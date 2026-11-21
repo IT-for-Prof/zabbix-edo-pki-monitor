@@ -9,6 +9,86 @@ BeforeAll {
     $script:Body = [byte[]]::new(40000); for ($i = 0; $i -lt $script:Body.Length; $i++) { $script:Body[$i] = [byte]($i % 251) }
 }
 
+Describe 'Verified CRL revalidation' {
+    It 'runs the coverage collector against a signed CRL and checks failure with a bad signature' -Skip:($env:OS -ne 'Windows_NT') {
+        $issuer = New-TestCert -Subject 'CN=HTTP coverage issuer' -Ca
+        $s = Start-FakeHttp -Data @{ Crl = (New-TestCrl -IssuerCert $issuer -Sign) } -Handler {
+            param($req, $data)
+            if ($req.Path -eq '/working.crl') { return @{ Status = 200; Body = $data.Crl } }
+            @{ Status = 404 }
+        }
+        try {
+            $cert = New-TestCert -Subject 'CN=HTTP coverage CA' -Ca -Issuer $issuer -Cdp "$($s.Url)/gone.crl","$($s.Url)/working.crl"
+            $script:HttpCrlTarget = @{ Cert = $cert; Issuer = $issuer; Id = 'test-ca'; Trusted = $true; Points = @(Get-PkiCrlPoints $cert) }
+            Mock Get-PkiDiscovery { @{ CrlTargets = @{ cert = $script:HttpCrlTarget }; Incomplete = 0 } }
+            Mock Initialize-PkiCacheDir { throw 'test runs without disk cache' }
+            $argv = @('1','0','','0','','','1','coverage','1')
+            $good = Invoke-PkiCollector -Argv $argv -Coverage -CacheDir $TestDrive
+            $good.availability | Should -Be 0
+            $good.redundancy | Should -Be 1
+            $bad = [byte[]]$s.Data.Crl.Clone()
+            $bad[-1] = $bad[-1] -bxor 1
+            $s.Data.Crl = $bad
+            $failed = Invoke-PkiCollector -Argv $argv -Coverage -CacheDir $TestDrive
+            $failed.availability | Should -Be 1
+            $failed.redundancy | Should -Be 0
+        } finally { Stop-FakeHttp $s }
+    }
+
+    It 'only reuses verified content for the same effective resource and validator' {
+        $s = Start-FakeHttp -Handler {
+            param($req, $data)
+            if ($req.Path -eq '/start') { return @{ Status = 307; Headers = @{ Location = $data.Path } } }
+            if ($req.Path -eq '/gone') { return @{ Status = 404 } }
+            if ($req.Headers['if-none-match'] -eq '"current"') { return @{ Status = 304; Headers = @{ ETag = '"current"' } } }
+            return @{ Status = 304; Headers = @{ ETag = '"different"' } }
+        } -Data @{ Path = '/verified' }
+        try {
+            Start-PkiPass
+            $cached = [pscustomobject]@{ ETag = '"current"'; FinalUrl = "$($s.Url)/verified"
+                Scope = @{ ThisUpdate = [datetime]::UtcNow.AddHours(-1); NextUpdate = [datetime]::UtcNow.AddHours(1) }
+                SignerStates = [pscustomobject]@{ thumb = 0 } }
+            $issuers = @(@{ Thumbprint = 'thumb' })
+            (Get-PkiNetworkCrl "$($s.Url)/start" $issuers $cached).Record | Should -Be $cached
+            $s.Data.Path = '/other'
+            (Get-PkiNetworkCrl "$($s.Url)/start" $issuers $cached).Status | Should -Be 2
+            $s.Data.Path = '/gone'
+            $failed = Get-PkiNetworkCrl "$($s.Url)/start" $issuers $cached
+            $failed.Status | Should -Be 1
+            $failed.Reason | Should -Be 'HTTP 404'
+        } finally { Stop-FakeHttp $s }
+    }
+    It 'rejects oversized complete downloads at the response header' {
+        $s = Start-FakeHttp -Data @{ Body = $script:Body } -Handler { param($req, $data) @{ Status = 200; Body = $data.Body } }
+        try {
+            Start-PkiPass
+            $r = Invoke-PkiHttp -Url "$($s.Url)/large.crl" -FullCrl -MaxBytes 16384
+            $r.State | Should -Be 1
+            $r.Http | Should -Be 200
+            $r.Bytes.Length | Should -Be 0
+        } finally { Stop-FakeHttp $s }
+    }
+    It 'starts the next pass at the first URL skipped by the deadline' {
+        $issuer = New-TestCert -Subject 'CN=Coverage rotation issuer' -Ca
+        $first = 'http://a.test/list.crl'
+        $second = 'http://b.test/list.crl'
+        $cert = New-TestCert -Subject 'CN=Coverage rotation CA' -Ca -Issuer $issuer -Cdp $first,$second
+        $targets = @{ cert = @{ Cert = $cert; Issuer = $issuer; Id = 'test-ca'; Trusted = $true; Points = @(Get-PkiCrlPoints $cert) } }
+        Mock Initialize-PkiCacheDir {}
+        Mock Test-PkiPassExpired { $script:Visited.Count -gt 0 }
+        Mock Get-PkiNetworkCrl {
+            $script:Visited.Add($Url)
+            @{ Status = 2; Reason = 'deadline'; Record = $null }
+        }
+        $script:Visited = [Collections.Generic.List[string]]::new()
+        (Invoke-PkiCrlCoverage $targets $true $TestDrive).availability | Should -Be 2
+        $script:Visited.ToArray() | Should -Be @($first)
+        $script:Visited.Clear()
+        (Invoke-PkiCrlCoverage $targets $true $TestDrive).availability | Should -Be 2
+        $script:Visited.ToArray() | Should -Be @($second)
+    }
+}
+
 Describe 'Redirects and partial content' {
     It 'Two 307 (the second with a relative Location), then 206: state 0 and the final address' {
         $s = Start-FakeHttp -Data @{ Body = $script:Body } -Handler {

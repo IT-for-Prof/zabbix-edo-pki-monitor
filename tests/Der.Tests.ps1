@@ -101,6 +101,78 @@ Describe 'Certificate URLs and key identifiers' {
     }
 }
 
+Describe 'CRL coverage' {
+    BeforeAll {
+        $script:FailedUrl = 'http://failed.test/a.crl'
+        $script:WorkingUrl = 'http://working.test/a.crl'
+        $script:Target = New-TestCert -Subject 'CN=Coverage CA' -Ca -Issuer $script:Root -Cdp $script:FailedUrl,$script:WorkingUrl
+        $script:Now = [datetime]::UtcNow
+        $script:CoverageTarget = @{ Cert = $script:Target; Issuer = $script:Root; Id = 'test-ca'; Trusted = $true; Points = @(Get-PkiCrlPoints $script:Target) }
+        function New-Probe([byte[]]$Crl, [int]$SignerState = 0) {
+            $signers = @{}
+            $signers[$script:Root.Thumbprint] = $SignerState
+            @{ Status = 0; Reason = ''; Record = @{ Scope = Read-PkiCrlScope $Crl; SignerStates = [pscustomobject]$signers } }
+        }
+    }
+    It 'preserves points and their individual names' {
+        $script:CoverageTarget.Points.Count | Should -Be 1
+        $script:CoverageTarget.Points[0].Urls | Should -Be @($script:FailedUrl,$script:WorkingUrl)
+    }
+    It 'evaluates a failed address against actual scope: <Case>' -ForEach @(
+        @{ Case = 'applicable';   Kind = 'valid';   Availability = 0; Redundancy = 1 }
+        @{ Case = 'all fail';     Kind = 'failed';  Availability = 1; Redundancy = 0 }
+        @{ Case = 'expired';      Kind = 'expired'; Availability = 1; Redundancy = 0 }
+        @{ Case = 'wrong key';    Kind = 'signer';  Availability = 1; Redundancy = 0 }
+        @{ Case = 'wrong scope';  Kind = 'scope';   Availability = 1; Redundancy = 0 }
+        @{ Case = 'unknown';      Kind = 'unknown'; Availability = 2; Redundancy = 2 }
+    ) {
+        $probes = @{}
+        $failure = @{ Status = 1; Reason = 'HTTP 404'; Record = $null }
+        $probes[$script:FailedUrl] = $failure
+        $fresh = New-TestCrl -IssuerCert $script:Root -Sign
+        $probes[$script:WorkingUrl] = switch ($Kind) {
+            'valid' { New-Probe $fresh }
+            'failed' { $failure }
+            'expired' { New-Probe (New-TestCrl -IssuerCert $script:Root -Sign -ThisUpdate $script:Now.AddHours(-2) -NextUpdate $script:Now.AddHours(-1)) }
+            'signer' { New-Probe $fresh 1 }
+            'scope' { New-Probe (New-TestCrl -IssuerCert $script:Root -Sign -Idp ([byte[]](0x30, 3, 0x81, 1, 255))) }
+            'unknown' { @{ Status = 2; Reason = 'not checked'; Record = $null } }
+        }
+        $state = Get-PkiCrlTargetState $script:CoverageTarget $probes $script:Now
+        $state.Availability | Should -Be $Availability
+        $state.Redundancy | Should -Be $Redundancy
+        $state.Diagnostic | Should -Match 'HTTP 404'
+    }
+    It 'verifies the full signed DER and rejects an altered signed byte' -Skip:($env:OS -ne 'Windows_NT') {
+        if (-not ('EdoPki.CrlStore' -as [type])) { Add-Type -TypeDefinition $script:PkiCrlStoreType }
+        $crl = New-TestCrl -IssuerCert $script:Root -Sign
+        $issuers = [IntPtr[]]@($script:Root.Handle)
+        [EdoPki.CrlStore]::Verify($crl, $issuers)[0] | Should -Be 0
+        $crl[-1] = $crl[-1] -bxor 1
+        [EdoPki.CrlStore]::Verify($crl, $issuers)[0] | Should -Not -Be 0
+    }
+    It 'unites complementary reason masks and fails if the unknown point cannot fill the gap' {
+        $point = {
+            param($Url, [byte[]]$Reasons)
+            $uri = New-PkiTlv 0x86 ([Text.Encoding]::ASCII.GetBytes($Url))
+            New-PkiTlv 0x30 ((New-PkiTlv 0xA0 (New-PkiTlv 0xA0 $uri)) + (New-PkiTlv 0x81 $Reasons))
+        }
+        $first = [byte[]](6,0x40); $rest = [byte[]](7,0x3F,0x80)
+        $dp = New-PkiTlv 0x30 ((& $point $script:FailedUrl $first) + (& $point $script:WorkingUrl $rest))
+        $cert = New-TestCert -Subject 'CN=Partitioned coverage CA' -Ca -Issuer $script:Root -CdpRaw $dp
+        $target = @{ Cert = $cert; Issuer = $script:Root; Id = 'test-ca'; Trusted = $true; Points = @(Get-PkiCrlPoints $cert) }
+        $target.Points.Count | Should -Be 2
+        $probes = @{}
+        $probes[$script:FailedUrl] = New-Probe (New-TestCrl -IssuerCert $script:Root -Sign -Idp (New-PkiTlv 0x30 (New-PkiTlv 0x83 $first)))
+        $probes[$script:WorkingUrl] = New-Probe (New-TestCrl -IssuerCert $script:Root -Sign -Idp (New-PkiTlv 0x30 (New-PkiTlv 0x83 $rest)))
+        (Get-PkiCrlTargetState $target $probes $script:Now).Availability | Should -Be 0
+        $probes[$script:FailedUrl] = @{ Status = 2; Reason = 'not checked'; Record = $null }
+        (Get-PkiCrlTargetState $target $probes $script:Now).Availability | Should -Be 2
+        $probes[$script:WorkingUrl] = @{ Status = 1; Reason = 'HTTP 404'; Record = $null }
+        (Get-PkiCrlTargetState $target $probes $script:Now).Availability | Should -Be 1
+    }
+}
+
 Describe 'OCSP' {
     It 'the request carries SHA-1 hashes of the issuer name and key and the serial number' {
         $req = New-PkiOcspRequest -Cert $script:Leaf -Issuer $script:Mid

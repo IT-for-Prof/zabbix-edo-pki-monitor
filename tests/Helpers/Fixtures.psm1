@@ -73,8 +73,7 @@ function ConvertTo-TestDerTime {
     New-PkiTlv 0x18 ([Text.Encoding]::ASCII.GetBytes($t.ToString('yyyyMMddHHmmss') + 'Z'))
 }
 
-# A CRL with a dummy signature: the collector never checks signatures. -PadEntries grows the revoked list
-# so the extensions (AKI) land in the tail, as with real lists.
+# -PadEntries grows the revoked list so AKI lands in the tail. Coverage tests opt into a real signature.
 function New-TestCrl {
     param(
         [Parameter(Mandatory)] $IssuerCert,
@@ -83,7 +82,9 @@ function New-TestCrl {
         [int] $PadEntries = 0,
         [string] $AkiHex = $null,
         [switch] $NoAki,
-        [switch] $UtcTime
+        [switch] $UtcTime,
+        [switch] $Sign,
+        [byte[]] $Idp = $null
     )
     $alg = New-PkiTlv 0x30 ((New-PkiOid '1.2.840.113549.1.1.11') + [byte[]](0x05, 0x00))
     $tbs = [byte[]](New-PkiInteger ([byte[]]1)) + $alg + $IssuerCert.SubjectName.RawData + (ConvertTo-TestDerTime $ThisUpdate -Utc:$UtcTime)
@@ -99,9 +100,20 @@ function New-TestCrl {
         $keyId = ConvertFrom-TestHex $AkiHex
         $akiExt = New-PkiTlv 0x30 ((New-PkiOid '2.5.29.35') + (New-PkiTlv 0x04 (New-PkiTlv 0x30 (New-PkiTlv 0x80 $keyId))))
         $numExt = New-PkiTlv 0x30 ((New-PkiOid '2.5.29.20') + (New-PkiTlv 0x04 (New-PkiInteger ([byte[]]7))))
-        $tbs += New-PkiTlv 0xA0 (New-PkiTlv 0x30 ($akiExt + $numExt))
+        $extensions = $akiExt + $numExt
+        if ($Idp) {
+            $extensions += New-PkiTlv 0x30 ((New-PkiOid '2.5.29.28') + [byte[]](1,1,255) + (New-PkiTlv 0x04 $Idp))
+        }
+        $tbs += New-PkiTlv 0xA0 (New-PkiTlv 0x30 $extensions)
     }
-    New-PkiTlv 0x30 ((New-PkiTlv 0x30 $tbs) + $alg + (New-PkiTlv 0x03 ([byte[]](0, 1, 2, 3))))
+    $tbs = New-PkiTlv 0x30 $tbs
+    $signature = [byte[]](1, 2, 3)
+    if ($Sign) {
+        $key = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($IssuerCert)
+        try { $signature = $key.SignData($tbs, [Security.Cryptography.HashAlgorithmName]::SHA256, [Security.Cryptography.RSASignaturePadding]::Pkcs1) }
+        finally { $key.Dispose() }
+    }
+    New-PkiTlv 0x30 ($tbs + $alg + (New-PkiTlv 0x03 ([byte[]]0 + $signature)))
 }
 
 function ConvertFrom-TestHex {

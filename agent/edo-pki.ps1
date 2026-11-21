@@ -175,29 +175,56 @@ function Get-PkiExtensionBytes {
     , $e.RawData
 }
 
+$script:PkiAllCrlReasons = 510 # RFC 5280 ReasonFlags uses bits 1 through 8.
+
+function Read-PkiCrlReasons {
+    param([byte[]]$Bytes, $Field)
+    if ($null -eq $Field) { return $script:PkiAllCrlReasons }
+    $value = Get-PkiValue $Bytes $Field
+    if ($value.Length -lt 2 -or $value.Length -gt 3 -or $value[0] -gt 7) { throw 'Invalid CRL reason flags' }
+    $mask = 0
+    for ($i = 1; $i -le 8; $i++) {
+        $byte = 1 + [int][Math]::Floor($i / 8)
+        if ($byte -lt $value.Length -and ($value[$byte] -band (128 -shr ($i % 8)))) { $mask = $mask -bor (1 -shl $i) }
+    }
+    if ($mask -eq 0) { throw 'Empty CRL reason flags' }
+    $mask
+}
+
+function Get-PkiCrlNames {
+    param([byte[]]$Bytes, $Field)
+    $parts = @(Get-PkiChildren $Bytes $Field)
+    if ($parts.Count -ne 1 -or $parts[0].Tag -ne 0xA0) { return @{ Names = @(); Other = $true } }
+    $names = @(Get-PkiChildren $Bytes $parts[0])
+    @{ Names = @($names | Where-Object { $_.Tag -eq 0x86 } | ForEach-Object { [Text.Encoding]::ASCII.GetString((Get-PkiValue $Bytes $_)) })
+       Other = $names.Count -eq 0 -or @($names | Where-Object { $_.Tag -ne 0x86 }).Count -gt 0 }
+}
+
+function Get-PkiCrlPoints {
+    param($Cert)
+    $cdp = Get-PkiExtensionBytes $Cert '2.5.29.31'
+    if ($null -eq $cdp) { return }
+    $seq = Read-PkiTlv $cdp 0
+    foreach ($dp in (Get-PkiChildren $cdp $seq)) {
+        $fields = @(Get-PkiChildren $cdp $dp)
+        $name = $fields | Where-Object { $_.Tag -eq 0xA0 } | Select-Object -First 1
+        if (-not $name) { continue }
+        $names = Get-PkiCrlNames $cdp $name
+        $urls = @($names.Names | Where-Object { $_ -match '^http://' } | ForEach-Object { 'http://' + $_.Substring(7) })
+        if ($urls.Count -eq 0) { continue }
+        $reason = $fields | Where-Object { $_.Tag -eq 0x81 } | Select-Object -First 1
+        @{ Urls = $urls; Names = $names.Names; Other = $names.Other
+           Reasons = Read-PkiCrlReasons $cdp $reason; Indirect = @($fields | Where-Object { $_.Tag -eq 0xA2 }).Count -gt 0 }
+    }
+}
+
 # http addresses of CDP and AIA (ocsp, caIssuers), in certificate order. DER, not Format(): the text form is
 # localized. Other schemes (ldap) are dropped here; character checks are the caller's job.
 function Get-PkiCertUrls {
     param($Cert)
-    $r = @{ Cdp = @(); Ocsp = @(); CaIssuers = @() }
+    $points = @(Get-PkiCrlPoints $Cert)
+    $r = @{ Cdp = @($points | ForEach-Object { $_.Urls }); CdpPoints = $points; Ocsp = @(); CaIssuers = @() }
     $isHttp = { param($u) $u -match '^(?i)http://' }
-    $cdp = Get-PkiExtensionBytes $Cert '2.5.29.31'
-    if ($null -ne $cdp) {
-        $seq = Read-PkiTlv $cdp 0
-        foreach ($dp in (Get-PkiChildren $cdp $seq)) {
-            foreach ($dpName in (Get-PkiChildren $cdp $dp)) {
-                if ($dpName.Tag -ne 0xA0) { continue }
-                foreach ($full in (Get-PkiChildren $cdp $dpName)) {
-                    if ($full.Tag -ne 0xA0) { continue }
-                    foreach ($gn in (Get-PkiChildren $cdp $full)) {
-                        if ($gn.Tag -ne 0x86) { continue }
-                        $u = [Text.Encoding]::ASCII.GetString((Get-PkiValue $cdp $gn))
-                        if (& $isHttp $u) { $r.Cdp += $u }
-                    }
-                }
-            }
-        }
-    }
     $aia = Get-PkiExtensionBytes $Cert '1.3.6.1.5.5.7.1.1'
     if ($null -ne $aia) {
         $seq = Read-PkiTlv $aia 0
@@ -559,24 +586,29 @@ function Invoke-PkiHttp {
         $RangeTo = $null,
         [int] $Tail = 0,
         [int] $MaxBytes = 16384,
-        [int] $TimeoutMs = $script:PkiBudget.HttpMs
+        [int] $TimeoutMs = $script:PkiBudget.HttpMs,
+        [switch] $FullCrl,
+        [string] $ETag,
+        [string] $ValidatorUrl
     )
     $budget = [Math]::Min($TimeoutMs, (Get-PkiPassRemainingMs))
+    $headerBudget = if ($FullCrl) { [Math]::Min($budget, $script:PkiBudget.HttpMs) } else { $budget }
     $shortened = $budget -lt $TimeoutMs
-    $r = @{ State = 0; Http = -1; Ms = -1; Bytes = [byte[]]@(); More = $false; Total = $null; Error = ''; FinalUrl = $Url; Dead = @() }
+    $r = @{ State = 0; Http = -1; Ms = -1; Bytes = [byte[]]@(); More = $false; Total = $null; Error = ''; FinalUrl = $Url; Dead = @()
+        ETag = ''; Conditional = $false }
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $current = [Uri]$Url
     $races = New-Object Collections.ArrayList
     try {
         for ($hop = 0; ; $hop++) {
-            $left = $budget - [int]$sw.ElapsedMilliseconds
+            $left = $headerBudget - [int]$sw.ElapsedMilliseconds
             $pinned = $null
             if ($left -gt 0 -and $current.HostNameType -eq [UriHostNameType]::Dns) {
                 # HttpWebRequest.Timeout does not cover name resolution (up to 15 s by its documentation): the name
                 # is resolved first within the budget, the request then gets the answer from the resolver cache.
                 $ips = Resolve-PkiHostAddress $current.DnsSafeHost $left
                 if ($null -eq $ips) { $r.State = 20; $r.Error = "имя $($current.DnsSafeHost) не разрешилось за $left мс"; return $r }
-                $left = $budget - [int]$sw.ElapsedMilliseconds
+                $left = $headerBudget - [int]$sw.ElapsedMilliseconds
                 if ($ips.Count -ge 2 -and $left -gt 0) {
                     $port = $current.Port
                     $known = @($ips | Where-Object { $script:PkiDeadAddresses.ContainsKey("${_}:$port") })
@@ -589,7 +621,7 @@ function Invoke-PkiHttp {
                         $race.Known = $known
                         [void]$races.Add($race)
                         $pinned = $race.Ip
-                        $left = $budget - [int]$sw.ElapsedMilliseconds
+                        $left = $headerBudget - [int]$sw.ElapsedMilliseconds
                     }
                 }
             }
@@ -609,6 +641,9 @@ function Invoke-PkiHttp {
             $q.UserAgent = 'edo-pki-monitor'
             $q.Timeout = $left
             $q.ReadWriteTimeout = $left
+            $r.Conditional = $FullCrl -and $ETag -and $current.AbsoluteUri -ceq $ValidatorUrl
+            if ($FullCrl) { $r.FinalUrl = $current.AbsoluteUri; $q.Headers['Cache-Control'] = 'no-cache' }
+            if ($r.Conditional) { $q.Headers['If-None-Match'] = $ETag }
             if ($Tail -gt 0) { $q.AddRange(-$Tail) } elseif ($null -ne $RangeFrom) { $q.AddRange([long]$RangeFrom, [long]$RangeTo) }
             if ($null -ne $Body) {
                 $q.ContentType = $ContentType
@@ -618,13 +653,14 @@ function Invoke-PkiHttp {
             # .NET Framework reads the whole body of a failing answer (up to 64 KB) before it returns the response, and
             # neither Timeout nor ReadWriteTimeout bounds that while the bytes keep coming: the wait is bounded here.
             $t = $q.GetResponseAsync()
-            if ([Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($t), [Math]::Max(0, $budget - [int]$sw.ElapsedMilliseconds)) -lt 0) { $q.Abort(); throw [TimeoutException]::new() }
+            if ([Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($t), [Math]::Max(0, $headerBudget - [int]$sw.ElapsedMilliseconds)) -lt 0) { $q.Abort(); throw [TimeoutException]::new() }
             if ($t.IsFaulted) {
                 $e = $t.Exception.InnerException
                 if ($e -is [Net.WebException] -and $null -ne $e.Response) { $p = $e.Response } else { throw $e }
             } else { $p = $t.Result }
             try {
                 $r.Http = [int]$p.StatusCode
+                $r.ETag = [string]$p.Headers['ETag']
                 if ($r.Http -in 301, 302, 303, 307, 308) {
                     $location = $p.Headers['Location']
                     if (-not $location) { $r.State = 30; $r.Error = "сервер ответил HTTP $($r.Http) без адреса переадресации"; return $r }
@@ -637,12 +673,14 @@ function Invoke-PkiHttp {
                     $r.FinalUrl = $next.AbsoluteUri
                     continue
                 }
-                if ($r.Http -ne 200 -and $r.Http -ne 206) { $r.State = 30; $r.Error = Get-PkiHttpErrorText $p ($budget - [int]$sw.ElapsedMilliseconds); return $r }
+                if ($FullCrl -and $r.Http -eq 304) { return $r }
+                if ($r.Http -ne 200 -and $r.Http -ne 206) { $r.State = 30; $r.Error = Get-PkiHttpErrorText $p ($headerBudget - [int]$sw.ElapsedMilliseconds); return $r }
+                if ($FullCrl -and ($r.Http -ne 200 -or $p.ContentLength -gt $MaxBytes)) { $r.State = 1; return $r }
                 $cr = $p.Headers['Content-Range']
                 if ($cr -match '/(\d+)\s*$') { $r.Total = [long]$Matches[1] }
                 $st = $p.GetResponseStream()
                 $buf = [byte[]]::new(16384)
-                $ms = New-Object IO.MemoryStream
+                $ms = if ($FullCrl -and $p.ContentLength -gt 0) { New-Object IO.MemoryStream ([int]$p.ContentLength) } else { New-Object IO.MemoryStream }
                 while ($true) {
                     $left = $budget - [int]$sw.ElapsedMilliseconds
                     if ($left -le 0) { $r.State = 20; $r.Error = "тело ответа не получено за $budget мс"; return $r }
@@ -650,16 +688,24 @@ function Invoke-PkiHttp {
                     if ($st.CanTimeout) { $st.ReadTimeout = $left }
                     $want = [Math]::Min($buf.Length, $MaxBytes + 1 - [int]$ms.Length)
                     if ($want -le 0) { break }
-                    $n = $st.Read($buf, 0, $want)
+                    if ($FullCrl -and -not $st.CanTimeout) {
+                        $read = $st.ReadAsync($buf, 0, $want)
+                        if ([Threading.Tasks.Task]::WaitAny([Threading.Tasks.Task[]]@($read), $left) -lt 0) { throw [TimeoutException]::new() }
+                        $n = $read.GetAwaiter().GetResult()
+                    } else { $n = $st.Read($buf, 0, $want) }
                     if ($n -le 0) { break }
                     $ms.Write($buf, 0, $n)
                 }
-                $all = $ms.ToArray()
-                if ($all.Length -gt $MaxBytes) {
+                if ($ms.Length -gt $MaxBytes) {
                     $r.More = $true
-                    $cut = [byte[]]::new($MaxBytes); [Array]::Copy($all, $cut, $MaxBytes); $all = $cut
+                    if ($FullCrl) { $r.State = 1; return $r }
+                    $r.Bytes = [byte[]]::new($MaxBytes)
+                    [Array]::Copy($ms.GetBuffer(), $r.Bytes, $MaxBytes)
+                } elseif ($FullCrl -and $ms.Length -eq $ms.Capacity) {
+                    $r.Bytes = $ms.GetBuffer()
+                } else {
+                    $r.Bytes = $ms.ToArray()
                 }
-                $r.Bytes = $all
                 return $r
             } finally {
                 # Abort before Close: closing a response on .NET Framework drains the rest of the body (a 52 MB list).
@@ -694,7 +740,7 @@ function Invoke-PkiHttp {
     } finally {
         $r.Ms = [int]$sw.ElapsedMilliseconds
         # A timeout of a budget shortened by the pass deadline says nothing about the address.
-        if ($r.State -eq 20 -and $shortened) { $r.State = 90; $r.Error = $script:PkiNotCheckedText }
+        if ($r.State -eq 20 -and $shortened -and (-not $FullCrl -or $sw.ElapsedMilliseconds -ge $budget)) { $r.State = 90; $r.Error = $script:PkiNotCheckedText }
         elseif ($r.State -ne 0 -and $r.FinalUrl -ne $Url) { $r.Error += ' (после переадресации на {0})' -f $r.FinalUrl }
         if ($races.Count) { $r.Dead = @(Complete-PkiRace $races ($budget - [int]$sw.ElapsedMilliseconds) -Shortened:$shortened) }
     }
@@ -842,7 +888,7 @@ function Add-PkiExpected {
 # non-self-signed links that have an http CDP). A refused address only raises Incomplete.
 function Get-PkiDiscovery {
     param([object[]]$Certificates = @(), [object[]]$ExtraStore = @(), [string[]]$ExplicitCrlUrls = @(), [datetime]$Now = [datetime]::UtcNow, [hashtable]$CertificateSources = @{})
-    $d = @{ Crl = [ordered]@{}; Aia = [ordered]@{}; Ocsp = New-Object Collections.ArrayList; Cas = [ordered]@{}; Incomplete = 0 }
+    $d = @{ Crl = [ordered]@{}; CrlTargets = [ordered]@{}; Aia = [ordered]@{}; Ocsp = New-Object Collections.ArrayList; Cas = [ordered]@{}; Incomplete = 0 }
     $chains = [Diagnostics.Stopwatch]::StartNew()
     $seen = @{}; $ocspSeen = @{}
     foreach ($c in @($Certificates)) {
@@ -857,8 +903,7 @@ function Get-PkiDiscovery {
         $chain.ChainPolicy.UrlRetrievalTimeout = [TimeSpan]::FromSeconds(1)
         foreach ($x in @($ExtraStore)) { if ($null -ne $x) { [void]$chain.ChainPolicy.ExtraStore.Add($x) } }
         try {
-            # The Build result is not used: an untrusted or partial chain still lists the links that matter.
-            [void]$chain.Build($c)
+            $trusted = $chain.Build($c)
             $links = @($chain.ChainElements | ForEach-Object { $_.Certificate })
         } finally { $chain.Reset() }
         for ($i = 0; $i -lt $links.Count; $i++) {
@@ -871,8 +916,7 @@ function Get-PkiDiscovery {
             $source = 'UNKNOWN'
             if ($CertificateSources.ContainsKey($c.Thumbprint)) { $source = [string]$CertificateSources[$c.Thumbprint] }
             $cdpUrls = New-Object Collections.ArrayList
-            foreach ($raw in $urls.Cdp) {
-                $u = 'http://' + $raw.Substring(7)
+            foreach ($u in $urls.Cdp) {
                 if (-not (Test-PkiUrl $u)) { $d.Incomplete++; continue }
                 [void]$cdpUrls.Add($u)
                 Add-PkiExpected $d.Crl $u $ca $e.Issuer $aki
@@ -888,6 +932,11 @@ function Get-PkiDiscovery {
                 if ($ocspSeen.ContainsKey($e.Thumbprint)) { continue }
                 $ocspSeen[$e.Thumbprint] = $true
                 [void]$d.Ocsp.Add(@{ Cert = $e; Issuer = $issuer; Url = $u; Id = Get-PkiCertId $e; Ca = $ca; Source = $source; NotAfter = $e.NotAfter.ToUniversalTime().ToString('yyyy-MM-dd') })
+            }
+            if ($cdpUrls.Count -gt 0 -and (-not $selfSigned -or $issuer)) {
+                if (-not $d.CrlTargets.Contains($e.Thumbprint) -or (-not $d.CrlTargets[$e.Thumbprint].Trusted -and $trusted)) {
+                    $d.CrlTargets[$e.Thumbprint] = @{ Cert = $e; Issuer = $issuer; Id = Get-PkiCertId $e; Trusted = $trusted; Points = $urls.CdpPoints }
+                }
             }
             if (-not $selfSigned -and $cdpUrls.Count -gt 0) {
                 $key = 'name:' + $e.Issuer
@@ -1098,10 +1147,12 @@ function Get-PkiCache {
 }
 
 function Save-PkiCache {
-    param([string]$Dir, $Cache)
-    $file = Join-Path $Dir 'cache.json'
+    param([string]$Dir, $Cache, [string]$FileName = 'cache.json', [int]$MaxChars = 0)
+    $json = ConvertTo-Json -InputObject $Cache -Depth 5 -Compress
+    if ($MaxChars -and $json.Length -ge $MaxChars) { return }
+    $file = Join-Path $Dir $FileName
     $tmp = Join-Path $Dir ('cache-' + [guid]::NewGuid().ToString('N') + '.tmp')
-    [IO.File]::WriteAllText($tmp, ($Cache | ConvertTo-Json -Depth 5 -Compress), (New-Object Text.UTF8Encoding $false))
+    [IO.File]::WriteAllText($tmp, $json, (New-Object Text.UTF8Encoding $false))
     if ([IO.File]::Exists($file)) { [IO.File]::Replace($tmp, $file, [NullString]::Value) } else { [IO.File]::Move($tmp, $file) }
 }
 
@@ -1120,7 +1171,7 @@ function Get-PkiNameKey {
 # day, or a certificate that expired after it was cached. After the first extraction that hits its limit the rest
 # of the pass uses the cache only, and the discovery share of the pass deadline is never exceeded.
 function Get-PkiContainerCertificates {
-    param([string]$CsptestPath, [string]$CacheDir, [int]$CsptestMs = $script:PkiBudget.CsptestMs, [int]$BudgetMs = $script:PkiBudget.DiscoveryMs)
+    param([string]$CsptestPath, [string]$CacheDir, [int]$CsptestMs = $script:PkiBudget.CsptestMs, [int]$BudgetMs = $script:PkiBudget.DiscoveryMs, [switch]$ReadOnlyCache)
     $r = @{ Certs = New-Object Collections.ArrayList; Source = [ordered]@{ name = 'containers'; state = 0; certs = 0; reason = 'VALID'; action = 'NONE' }; Incomplete = 0 }
     if (-not $CsptestPath -or -not [IO.File]::Exists($CsptestPath)) { $d = Get-PkiSourceDiagnostic 'CSP_NOT_INSTALLED'; $r.Source.state = 1; $r.Source.reason = $d.Reason; $r.Source.action = $d.Action; $r.Incomplete = 1; return $r }
     $sw = [Diagnostics.Stopwatch]::StartNew()
@@ -1179,7 +1230,7 @@ function Get-PkiContainerCertificates {
         $cached = ConvertFrom-PkiCachedCert $cache.containers[$k]
         if ($null -ne $cached) { [void]$r.Certs.Add($cached) }
     }
-    Save-PkiCache $CacheDir $cache
+    if (-not $ReadOnlyCache) { Save-PkiCache $CacheDir $cache }
     $r.Source.certs = $r.Certs.Count
     $r
 }
@@ -1194,6 +1245,23 @@ namespace EdoPki {
         [DllImport("crypt32.dll", SetLastError = true, CharSet = CharSet.Unicode)] static extern IntPtr CertOpenStore(IntPtr prov, uint enc, IntPtr hp, uint flags, string para);
         [DllImport("crypt32.dll", SetLastError = true)] static extern IntPtr CertEnumCRLsInStore(IntPtr store, IntPtr prev);
         [DllImport("crypt32.dll")] public static extern bool CertCloseStore(IntPtr store, uint flags);
+        [DllImport("crypt32.dll")] static extern IntPtr CertCreateCRLContext(uint encoding, byte[] data, uint size);
+        [DllImport("crypt32.dll")] static extern bool CertFreeCRLContext(IntPtr crl);
+        [DllImport("crypt32.dll", SetLastError = true)] static extern bool CryptVerifyCertificateSignatureEx(
+            IntPtr provider, uint encoding, uint subjectType, IntPtr subject, uint issuerType, IntPtr issuer, uint flags, IntPtr extra);
+
+        public static int[] Verify(byte[] bytes, IntPtr[] issuers) {
+            var results = new int[issuers.Length];
+            var crl = CertCreateCRLContext(1, bytes, (uint)bytes.Length);
+            if (crl == IntPtr.Zero) return null;
+            try {
+                for (int i = 0; i < issuers.Length; i++) {
+                    results[i] = CryptVerifyCertificateSignatureEx(IntPtr.Zero, 1, 3, crl, 2, issuers[i], 0, IntPtr.Zero)
+                        ? 0 : Marshal.GetLastWin32Error();
+                }
+                return results;
+            } finally { CertFreeCRLContext(crl); }
+        }
         // CERT_STORE_PROV_SYSTEM_W, CERT_SYSTEM_STORE_LOCAL_MACHINE | CERT_STORE_READONLY_FLAG | CERT_STORE_OPEN_EXISTING_FLAG
         public static IntPtr OpenMachine(string name) {
             IntPtr s = CertOpenStore((IntPtr)10, 0, IntPtr.Zero, 0x20000 | 0x8000 | 0x4000, name);
@@ -1215,6 +1283,239 @@ namespace EdoPki {
     }
 }
 '@
+
+function Read-PkiCrlScope {
+    param([byte[]]$Bytes)
+    $head = Read-PkiCrlHead $Bytes
+    if (-not $head -or $head.Total -ne $Bytes.Length -or -not $head.NextUpdate) { throw 'Invalid complete CRL' }
+    $outer = Read-PkiTlv $Bytes 0
+    $tbs = Read-PkiTlv $Bytes $outer.Val
+    $children = @(Get-PkiChildren $Bytes $tbs)
+    $scope = @{ Issuer = $head.Issuer; Aki = ''; ThisUpdate = $head.ThisUpdate; NextUpdate = $head.NextUpdate
+        Names = @(); Named = $false; Other = $false; RestrictedTo = ''; Reasons = $script:PkiAllCrlReasons; Unsupported = $false }
+    if ($children[-1].Tag -ne 0xA0) { return $scope }
+    $exts = Read-PkiTlv $Bytes $children[-1].Val
+    foreach ($extension in (Get-PkiChildren $Bytes $exts)) {
+        $parts = @(Get-PkiChildren $Bytes $extension)
+        $oid = ConvertFrom-PkiOid $Bytes $parts[0]
+        if ($oid -eq '2.5.29.27') { $scope.Unsupported = $true; continue }
+        if ($oid -eq '2.5.29.35') {
+            $aki = Read-PkiTlv $Bytes $parts[-1].Val
+            $id = Get-PkiChildren $Bytes $aki | Where-Object { $_.Tag -eq 0x80 } | Select-Object -First 1
+            if ($id) { $scope.Aki = ConvertTo-PkiHex (Get-PkiValue $Bytes $id) }
+        }
+        if ($oid -ne '2.5.29.28') {
+            if ($parts.Count -eq 3 -and $oid -notin '2.5.29.20','2.5.29.35') { $scope.Unsupported = $true }
+            continue
+        }
+        $idp = Read-PkiTlv $Bytes $parts[-1].Val
+        foreach ($field in (Get-PkiChildren $Bytes $idp)) {
+            switch ($field.Tag) {
+                0xA0 { $names = Get-PkiCrlNames $Bytes $field; $scope.Named = $true; $scope.Names = $names.Names; $scope.Other = $names.Other }
+                0x81 { if ($Bytes[$field.Val]) { $scope.RestrictedTo = 'user' } }
+                0x82 { if ($Bytes[$field.Val]) { $scope.RestrictedTo = 'ca' } }
+                0x83 { $scope.Reasons = Read-PkiCrlReasons $Bytes $field }
+                0x84 { if ($Bytes[$field.Val]) { $scope.Unsupported = $true } }
+                0x85 { if ($Bytes[$field.Val]) { $scope.RestrictedTo = 'attribute' } }
+                default { $scope.Unsupported = $true }
+            }
+        }
+    }
+    $scope
+}
+
+# Positive values are the reasons covered, zero is proven inapplicable, and -1 is undecidable.
+function Get-PkiCrlPointCoverage {
+    param($Scope, $Point, [bool]$IsCa, [datetime]$Now)
+    if (([datetime]$Scope.NextUpdate).ToUniversalTime() -le $Now -or ([datetime]$Scope.ThisUpdate).ToUniversalTime() -gt $Now) { return 0 }
+    if ($Scope.Unsupported -or $Point.Indirect) { return -1 }
+    if ($Scope.RestrictedTo -eq 'attribute' -or ($IsCa -and $Scope.RestrictedTo -eq 'user') -or
+        (-not $IsCa -and $Scope.RestrictedTo -eq 'ca')) { return 0 }
+    if ($Scope.Named) {
+        $match = @($Scope.Names | Where-Object { $Point.Names -ccontains $_ }).Count -gt 0
+        if (-not $match) {
+            if ($Scope.Other -or $Point.Other) { return -1 }
+            return 0
+        }
+    }
+    $Scope.Reasons -band $Point.Reasons
+}
+
+function Test-PkiStrongETag {
+    param([string]$Value)
+    $Value -cmatch '^"[\x21\x23-\x7E]{0,252}"\z'
+}
+
+function Get-PkiNetworkCrl {
+    param([string]$Url, [object[]]$Issuers, $Cached)
+    $now = [datetime]::UtcNow
+    $tag = ''; $validatorUrl = ''
+    try {
+        if ($Cached -and (Test-PkiStrongETag $Cached.ETag) -and (([datetime]$Cached.Scope.ThisUpdate).ToUniversalTime() -le $now) -and
+            (([datetime]$Cached.Scope.NextUpdate).ToUniversalTime() -gt $now) -and
+            @($Issuers | Where-Object { $Cached.SignerStates.PSObject.Properties[$_.Thumbprint] -eq $null }).Count -eq 0) {
+            $validatorUrl = $Cached.FinalUrl
+            $tag = $Cached.ETag
+        }
+    } catch { }
+    $http = Invoke-PkiHttp -Url $Url -FullCrl -ETag $tag -ValidatorUrl $validatorUrl -MaxBytes 64MB -TimeoutMs 300000
+    if ($http.Http -eq 304) {
+        if ($http.Conditional -and $http.ETag -ceq $tag -and $http.FinalUrl -ceq $validatorUrl) {
+            return @{ Status = 0; Reason = ''; Record = $Cached }
+        }
+        $http = Invoke-PkiHttp -Url $Url -FullCrl -MaxBytes 64MB -TimeoutMs 300000
+    }
+    if ($http.State -ne 0 -or $http.Http -ne 200) {
+        if ($http.State -eq 90 -or $http.State -eq 1 -or $http.Http -in 200,304) {
+            return @{ Status = 2; Reason = 'не удалось получить полный список'; Record = $null }
+        }
+        $reason = if ($http.Http -ge 100) { 'HTTP ' + $http.Http } else { $http.Error }
+        return @{ Status = 1; Reason = $reason; Record = $null }
+    }
+    try { $scope = Read-PkiCrlScope $http.Bytes }
+    catch { return @{ Status = 1; Reason = 'некорректный CRL'; Record = $null } }
+    if ($scope.Unsupported) { return @{ Status = 2; Reason = 'неподдерживаемый формат CRL'; Record = $null } }
+    if (Test-PkiPassExpired) { return @{ Status = 2; Reason = 'исчерпан бюджет проверки'; Record = $null } }
+    $states = [ordered]@{}
+    foreach ($issuer in $Issuers) { $states[$issuer.Thumbprint] = 1 }
+    $matching = @($Issuers | Where-Object {
+        $ski = Get-PkiSki $_
+        $_.Subject -eq $scope.Issuer -and (-not $scope.Aki -or -not $ski -or $ski -eq $scope.Aki)
+    })
+    if ($matching.Count) {
+        try {
+            if (-not ('EdoPki.CrlStore' -as [type])) { Add-Type -TypeDefinition $script:PkiCrlStoreType }
+            $codes = [EdoPki.CrlStore]::Verify($http.Bytes, [IntPtr[]]@($matching | ForEach-Object { $_.Handle }))
+            if ($null -eq $codes) { return @{ Status = 1; Reason = 'некорректный CRL'; Record = $null } }
+            for ($i = 0; $i -lt $matching.Count; $i++) {
+                $states[$matching[$i].Thumbprint] = switch ($codes[$i]) {
+                    0 { 0 }
+                    -2146893818 { 1 } # NTE_BAD_SIGNATURE
+                    default { 2 }
+                }
+            }
+        } catch { return @{ Status = 2; Reason = 'проверка подписи CRL недоступна'; Record = $null } }
+    }
+    $record = [pscustomobject]@{ ETag = $http.ETag; FinalUrl = $http.FinalUrl; Scope = $scope; SignerStates = [pscustomobject]$states }
+    @{ Status = 0; Reason = ''; Record = $record }
+}
+
+function Get-PkiCrlTargetState {
+    param($Target, $ByUrl, [datetime]$Now)
+    if (-not $Target.Trusted -or $null -eq $Target.Issuer) {
+        return @{ Availability = 2; Redundancy = 2; Diagnostic = "$($Target.Id): не подтверждён путь к издателю" }
+    }
+    $usage = $Target.Issuer.Extensions['2.5.29.15']
+    if ($usage -and -not ($usage.KeyUsages -band [Security.Cryptography.X509Certificates.X509KeyUsageFlags]::CrlSign)) {
+        return @{ Availability = 1; Redundancy = 0; Diagnostic = "$($Target.Id): у ключа издателя нет cRLSign" }
+    }
+    $isCa = Test-PkiCaCertificate $Target.Cert
+    $covered = 0; $uncertain = 0
+    $failures = New-Object Collections.Generic.List[string]
+    $unknowns = New-Object Collections.Generic.List[string]
+    foreach ($point in $Target.Points) {
+        foreach ($url in $point.Urls) {
+            $probe = if ($ByUrl.ContainsKey($url)) { $ByUrl[$url] } else { $null }
+            $reason = 'адрес пропущен или не поддерживается'
+            $mask = -1
+            if ($null -ne $probe) {
+                $reason = $probe.Reason
+                if ($probe.Status -eq 1) { $mask = 0 }
+                elseif ($probe.Status -eq 0 -and $point.Indirect) { $reason = 'косвенный CRL не поддерживается' }
+                elseif ($probe.Status -eq 0) {
+                    $signer = $probe.Record.SignerStates.PSObject.Properties[$Target.Issuer.Thumbprint]
+                    if ($signer -and $signer.Value -eq 0) {
+                        $mask = Get-PkiCrlPointCoverage $probe.Record.Scope $point $isCa $Now
+                        $reason = if ($mask -eq 0) { 'срок или область CRL не подходят' } else { 'область CRL не определена' }
+                    } elseif ($signer -and $signer.Value -eq 1) { $mask = 0; $reason = 'издатель или подпись CRL не совпадают' }
+                    else { $reason = 'подпись CRL не проверена' }
+                }
+            }
+            if ($mask -eq -1) {
+                $uncertain = $uncertain -bor $point.Reasons
+                if ($unknowns.Count -lt 2) { $unknowns.Add("$url ($reason)") }
+            }
+            elseif ($mask -eq 0) { if ($failures.Count -lt 2) { $failures.Add("$url ($reason)") } }
+            else { $covered = $covered -bor $mask }
+        }
+    }
+    if ($covered -eq $script:PkiAllCrlReasons) {
+        $a = 0
+        $r = if ($failures.Count) { 1 } elseif ($unknowns.Count) { 2 } else { 0 }
+    } elseif (($covered -bor $uncertain) -eq $script:PkiAllCrlReasons) { $a = 2; $r = 2 }
+    else { $a = 1; $r = 0 }
+    $details = $failures.ToArray() + $unknowns.ToArray()
+    if ($a -eq 1 -and $details.Count -eq 0) { $details = @('списки покрывают только часть причин отзыва') }
+    @{ Availability = $a; Redundancy = $r; Diagnostic = if ($details.Count) { "$($Target.Id): " + ($details -join ', ') } else { '' } }
+}
+
+function Invoke-PkiCrlCoverage {
+    param($Targets, [bool]$Complete, [string]$CacheDir)
+    $issuingByUrl = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+    foreach ($target in $Targets.Values) {
+        foreach ($url in ($target.Points | ForEach-Object { $_.Urls })) {
+            if (-not (Test-PkiUrl $url)) { continue }
+            if (-not $issuingByUrl.ContainsKey($url)) { $issuingByUrl[$url] = @{} }
+            if ($target.Trusted -and $target.Issuer) { $issuingByUrl[$url][$target.Issuer.Thumbprint] = $target.Issuer }
+        }
+    }
+    $lock = $null; $cache = $null
+    $fileName = 'crl-coverage.json'
+    if ($issuingByUrl.Count) {
+        try { [void](Initialize-PkiCacheDir $CacheDir); $trustedCache = $true }
+        catch { $trustedCache = $false }
+        if ($trustedCache) {
+            try { $lock = [IO.File]::Open((Join-Path $CacheDir 'crl-coverage.lock'), 'OpenOrCreate', 'ReadWrite', 'None') }
+            catch { return @{ availability = 2; redundancy = 2; diagnostic = 'кэш сетевой проверки CRL занят или недоступен' } }
+            $path = Join-Path $CacheDir $fileName
+            try {
+                if ([IO.File]::Exists($path) -and (Get-Item -LiteralPath $path).Length -le 1MB) { $cache = [IO.File]::ReadAllText($path) | ConvertFrom-Json }
+            } catch { }
+        }
+    }
+    try {
+        $byUrl = [Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
+        $next = [ordered]@{}
+        [string[]]$urls = @($issuingByUrl.Keys)
+        [Array]::Sort($urls, [StringComparer]::Ordinal)
+        $cursor = if ($cache -and $cache.PSObject.Properties['next_url']) { [Array]::IndexOf($urls, [string]$cache.next_url) } else { -1 }
+        if ($cursor -gt 0) { $urls = $urls[$cursor..($urls.Count - 1)] + $urls[0..($cursor - 1)] }
+        $nextUrl = ''
+        foreach ($url in $urls) {
+            $issuers = @($issuingByUrl[$url].Values)
+            if (-not $issuers.Count) { continue }
+            $key = Get-PkiNameKey $url
+            $cached = if ($cache -and $cache.v -eq 1 -and $cache.entries -and $cache.entries.PSObject.Properties[$key]) {
+                $cache.entries.PSObject.Properties[$key].Value
+            } else { $null }
+            $record = $cached
+            if (-not (Test-PkiPassExpired)) {
+                $probe = Get-PkiNetworkCrl $url $issuers $cached
+                $byUrl[$url] = $probe
+                if ($probe.Record) { $record = $probe.Record }
+            } elseif (-not $nextUrl) { $nextUrl = $url }
+            try {
+                if ($record -and (Test-PkiStrongETag $record.ETag) -and
+                    @($record.SignerStates.PSObject.Properties | Where-Object { $_.Value -eq 0 }).Count) { $next[$key] = $record }
+            } catch { }
+        }
+        if ($lock) {
+            try { Save-PkiCache $CacheDir @{ v = 1; entries = $next; next_url = $nextUrl } $fileName -MaxChars 1MB } catch { }
+        }
+    } finally { if ($lock) { $lock.Dispose() } }
+    $now = [datetime]::UtcNow
+    $states = @($Targets.Values | ForEach-Object { Get-PkiCrlTargetState $_ $byUrl $now })
+    $summary = @{ availability = 0; redundancy = 0; diagnostic = '' }
+    foreach ($key in 'availability','redundancy') {
+        if (@($states | Where-Object { $_[$key] -eq 1 }).Count) { $summary[$key] = 1 }
+        elseif (-not $Complete -or @($states | Where-Object { $_[$key] -eq 2 }).Count) { $summary[$key] = 2 }
+        elseif (-not $states.Count) { $summary[$key] = 3 }
+    }
+    $details = @($states | Where-Object { $_.Diagnostic } | Select-Object -First 6 | ForEach-Object { $_.Diagnostic })
+    if (-not $Complete) { $details = @('обнаружение сертификатов неполное') + $details }
+    $summary.diagnostic = $details -join '; '
+    $summary
+}
 
 function Read-PkiLocalCrls {
     param([IntPtr]$StoreHandle = [IntPtr]::Zero)
@@ -1409,7 +1710,7 @@ function Test-PkiTspService {
 
 # ---------------------------------------------------------------- pass
 
-$script:PkiVersion = '1.6.0'
+$script:PkiVersion = '1.7.0'
 
 # Positional arguments: network, local, stores, containers, crl_urls, tsp_urls, applicable. Lists are comma-separated.
 function Test-PkiArgs {
@@ -1446,11 +1747,15 @@ function Invoke-PkiCollector {
         [int] $PassBudgetMs = $script:PkiBudget.PassMs,
         # Manual mode only; the Zabbix call leaves both off, so its output keeps the contract fields.
         [string[]] $UserStores = @(),
-        [switch] $IncludeSubjects
+        [switch] $IncludeSubjects,
+        [switch] $Coverage
     )
     Start-PkiPass -BudgetMs $PassBudgetMs
     $opt = Test-PkiArgs $Argv
     if ($opt.Error) { return New-PkiErrorResult $opt.Error ([int]$script:PkiPass.ElapsedMilliseconds) }
+    if ($Coverage -and (-not $opt.Network -or -not $opt.Applicable -or $Argv[8] -ceq '0')) {
+        return @{ availability = 3; redundancy = 3; diagnostic = 'сетевая проверка применимости CRL отключена' }
+    }
     $now = [datetime]::UtcNow
     $r = [ordered]@{ v = 1; ver = $script:PkiVersion; ms = 0; deadline = 0; error = ''; incomplete = 0; sources_complete = 1; objects = 0; ca_certs = ''; diagnostic = ''; sources = New-Object Collections.ArrayList
         crl = New-Object Collections.ArrayList; aia = New-Object Collections.ArrayList; ocsp = New-Object Collections.ArrayList; certs = New-Object Collections.ArrayList
@@ -1484,7 +1789,7 @@ function Invoke-PkiCollector {
         $r.incomplete += $s.Incomplete
         if ($s.Incomplete -gt 0) { $r.sources_complete = 0 }
     }
-    $useCache = $opt.Containers -or $opt.CrlUrls.Count -gt 0
+    $useCache = -not $Coverage -and ($opt.Containers -or $opt.CrlUrls.Count -gt 0)
     $cache = $null
     if ($useCache) {
         # A cache path a user keeps planted or holds open must not blind the network checks: they run without it.
@@ -1493,7 +1798,7 @@ function Invoke-PkiCollector {
     }
     if ($opt.Containers) {
         if (-not $CsptestPath) { $CsptestPath = Find-PkiCsptest }
-        $cc = Get-PkiContainerCertificates -CsptestPath $CsptestPath -CacheDir $CacheDir
+        $cc = Get-PkiContainerCertificates -CsptestPath $CsptestPath -CacheDir $CacheDir -ReadOnlyCache:$Coverage
         foreach ($x in $cc.Certs) { [void]$all.Add($x); [void]$subjects.Add($x); $certificateSources[$x.Thumbprint] = 'CONTAINER' }
         [void]$r.sources.Add($cc.Source)
         $r.incomplete += $cc.Incomplete
@@ -1502,12 +1807,15 @@ function Invoke-PkiCollector {
     $d = Get-PkiDiscovery -Certificates $subjects.ToArray() -ExtraStore (@($ExtraStore) + $all.ToArray()) -ExplicitCrlUrls $opt.CrlUrls -Now $now -CertificateSources $certificateSources
     $r.incomplete += $d.Incomplete
     if ($d.Incomplete -gt 0) { $r.sources_complete = 0 }
+    if ($Coverage) { return Invoke-PkiCrlCoverage -Targets $d.CrlTargets -Complete ($r.sources_complete -eq 1) -CacheDir $CacheDir }
 
     if ($useCache) { $cache = Get-PkiCache $CacheDir }
     if ($opt.Network) {
+        $coveredUrls = @($d.CrlTargets.Values | ForEach-Object { $_.Points } | ForEach-Object { $_.Urls })
         foreach ($url in @($d.Crl.Keys)) {
-            if (Test-PkiPassExpired) { [void]$r.crl.Add((New-PkiUncheckedRow crl $url $d.Crl[$url].Ca)); continue }
-            $x = Test-PkiCrlAddress -Url $url -Entry $d.Crl[$url] -Now $now
+            $x = if (Test-PkiPassExpired) { @{ Row = New-PkiUncheckedRow crl $url $d.Crl[$url].Ca; Learned = $null } }
+            else { Test-PkiCrlAddress -Url $url -Entry $d.Crl[$url] -Now $now }
+            $x.Row.coverage_managed = [int](($coveredUrls -ccontains $url) -and ($opt.CrlUrls -notcontains $url))
             [void]$r.crl.Add($x.Row)
             if ($null -ne $x.Learned -and $null -ne $cache) { $cache.crl_issuers[$url] = @{ issuer = $x.Learned.Issuer; aki = $x.Learned.Aki } }
         }
@@ -1615,7 +1923,7 @@ function Invoke-PkiCollector {
 $script:PkiContract = [ordered]@{
     result = @('v', 'ver', 'ms', 'deadline', 'error', 'incomplete', 'sources_complete', 'objects', 'ca_certs', 'diagnostic', 'sources', 'crl', 'aia', 'ocsp', 'certs', 'local', 'tsp', 'clock_skew_s')
     sources = @('name', 'state', 'certs', 'reason', 'action')
-    crl = @('url', 'ca', 'state', 'http', 'ms', 'hours_left', 'error', 'reason', 'action', 'diagnostic')
+    crl = @('url', 'ca', 'state', 'http', 'ms', 'hours_left', 'error', 'reason', 'action', 'diagnostic', 'coverage_managed')
     aia = @('url', 'ca', 'state', 'http', 'ms', 'error', 'reason', 'action', 'diagnostic')
     ocsp = @('url', 'state', 'http', 'ms', 'error', 'reason', 'action', 'diagnostic')
     certs = @('id', 'ca', 'not_after', 'ocsp', 'status', 'source')
@@ -1630,7 +1938,7 @@ $script:PkiStateNames = [ordered]@{
 $script:PkiCertStatusNames = [ordered]@{ '-1' = 'NOT_CHECKED'; '0' = 'GOOD'; '1' = 'REVOKED'; '2' = 'UNKNOWN' }
 $script:PkiLocalStateNames = [ordered]@{ '0' = 'VALID'; '1' = 'MISSING'; '2' = 'EXPIRED' }
 $script:PkiMaxOutput = 55000
-$script:PkiFallbackJson = '{"v":1,"ver":"1.6.0","ms":-1,"deadline":0,"error":"JSON serialization failed","incomplete":0}'
+$script:PkiFallbackJson = '{"v":1,"ver":"1.7.0","ms":-1,"deadline":0,"error":"JSON serialization failed","incomplete":0}'
 
 # One line of ASCII JSON: non-ASCII as \uXXXX so the console code page cannot corrupt it. Diagnostics are
 # degraded before the 60 000-character server safety limit so state, reason and action survive truncation.
@@ -2062,7 +2370,11 @@ if ($MyInvocation.InvocationName -ne '.') {
     }
     $json = $script:PkiFallbackJson
     try {
-        $result = Invoke-PkiCollector -Argv ([string[]]@($args))
+        $coverage = $args.Count -ge 8 -and $args[7] -ceq 'coverage'
+        if ($coverage -and ($args.Count -ne 9 -or $args[8] -cnotmatch '^[01]\z')) { throw 'invalid CRL coverage flag' }
+        $budget = if ($coverage) { 570000 } else { $script:PkiBudget.PassMs }
+        $result = Invoke-PkiCollector -Argv ([string[]]@($args)) -Coverage:$coverage -PassBudgetMs $budget
+        if ($coverage -and $result.Contains('diagnostic') -and $result.diagnostic.Length -gt 2000) { $result.diagnostic = $result.diagnostic.Substring(0, 1999) + [char]0x2026 }
         $json = ConvertTo-PkiOutput $result
     } catch {
         try { $json = ConvertTo-PkiOutput (New-PkiErrorResult (Get-PkiErrorText $_.Exception)) } catch { $json = $script:PkiFallbackJson }

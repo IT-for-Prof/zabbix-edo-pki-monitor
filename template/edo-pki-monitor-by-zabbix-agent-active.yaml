@@ -1,5 +1,5 @@
 zabbix_export:
-  version: '7.0'
+  version: '8.0'
   template_groups:
     - uuid: 083a756bf2ca43a2928f1fa1fbae3eda
       name: Templates/Custom
@@ -12,17 +12,150 @@ zabbix_export:
 
         Один проход сборщика edo-pki.ps1 раз в {$PKI.INTERVAL} отдаёт JSON; правила обнаружения заводят объекты по адресам, сертификатам, УЦ и службам. Сетевые проверки выключаются {$PKI.NETWORK} = 0, локальные списки — {$PKI.LOCAL} = 0.
 
-        Требования: Zabbix agent 2 7.0 (не новее сервера 7.0); edo-pki.ps1 и edo-pki-monitor.conf на хосте; «Windows by Zabbix agent active» на том же хосте; КриптоПро CSP — для контейнеров; исходящий HTTP (порт 80) к узлам УЦ для powershell.exe.
+        Требования: Zabbix Server, Proxy и Agent 2 серии 8.0; edo-pki.ps1 и edo-pki-monitor.conf на хосте; «Windows by Zabbix agent active» на том же хосте; КриптоПро CSP — для контейнеров; исходящий HTTP (порт 80) к узлам УЦ для powershell.exe.
 
         Author:  Konstantin Tyutyunnik / Константин Тютюнник
         Site:    https://itforprof.com
         Repo:    https://github.com/IT-for-Prof/zabbix-edo-pki-monitor
       vendor:
         name: itforprof.com
-        version: 1.6.0
+        version: 1.7.0
       groups:
         - name: Templates/Custom
       items:
+        - uuid: 969e6b9bea284b33a67c44c3dcd9d715
+          name: 'EDO PKI CRL: результат проверки применимости'
+          type: ZABBIX_ACTIVE
+          key: 'edo.pki.crl.coverage["{$PKI.NETWORK}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.APPLICABLE}","{$PKI.CRL.COVERAGE}"]'
+          delay: 15m
+          history: 7d
+          value_type: TEXT
+          timeout: 600s
+          tags:
+            - tag: component
+              value: crl
+        - uuid: f4d96d6d77c04c17ae7330915e83cdab
+          name: 'EDO PKI CRL: доступность применимого списка'
+          type: DEPENDENT
+          key: edo.pki.crl.coverage.availability
+          delay: '0'
+          history: 30d
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.availability
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '2'
+          master_item:
+            key: 'edo.pki.crl.coverage["{$PKI.NETWORK}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.APPLICABLE}","{$PKI.CRL.COVERAGE}"]'
+          tags:
+            - tag: component
+              value: crl
+          triggers:
+            - uuid: df7e36c969344ca5b6b9e42d234b3692
+              expression: 'count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"eq",1)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"ne",1)=0 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and {$PKI.CRL.COVERAGE}=1 and {$PKI.NETWORK}=1 and {$PKI.APPLICABLE}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)="")'
+              recovery_mode: RECOVERY_EXPRESSION
+              recovery_expression: '(count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"eq",0)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"ne",0)=0) or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)=3 or {$PKI.CRL.COVERAGE}=0 or {$PKI.NETWORK}=0 or {$PKI.APPLICABLE}=0'
+              name: 'EDO PKI CRL: нет применимого списка по сети'
+              event_name: 'EDO PKI CRL: нет применимого списка по сети с {HOST.NAME}'
+              priority: AVERAGE
+              manual_close: YES
+              description: |
+                Сетевые CDP не дают требуемого покрытия для одного или нескольких звеньев. Что делать: открыть операционные данные и проверить указанные URL, срок, издателя и область CRL.
+              opdata: '{{ITEM.LASTVALUE4}.regsub("(.*)", \1)}'
+              dependencies:
+                - name: 'Windows: Active checks are not available'
+                  expression: 'min(/Windows by Zabbix agent active/zabbix[host,active_agent,available],{$AGENT.TIMEOUT})=2'
+                - name: 'Windows: Zabbix agent is not available'
+                  expression: 'nodata(/Windows by Zabbix agent active/agent.ping,{$AGENT.NODATA_TIMEOUT})=1'
+              tags:
+                - tag: scope
+                  value: availability
+                - tag: component
+                  value: crl
+                - tag: failure
+                  value: coverage
+        - uuid: c20042eed7ad4bd9bfb037b246f48377
+          name: 'EDO PKI CRL: резервирование источников'
+          type: DEPENDENT
+          key: edo.pki.crl.coverage.redundancy
+          delay: '0'
+          history: 30d
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.redundancy
+              error_handler: CUSTOM_VALUE
+              error_handler_params: '2'
+          master_item:
+            key: 'edo.pki.crl.coverage["{$PKI.NETWORK}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.APPLICABLE}","{$PKI.CRL.COVERAGE}"]'
+          tags:
+            - tag: component
+              value: crl
+          triggers:
+            - uuid: ef8ea93604424cc28c3f342bde913f2e
+              expression: 'count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"eq",1)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"ne",1)=0 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.NODATA})=0 and {$PKI.CRL.COVERAGE}=1 and {$PKI.NETWORK}=1 and {$PKI.APPLICABLE}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)="")'
+              recovery_mode: RECOVERY_EXPRESSION
+              recovery_expression: '(count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"eq",0)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"ne",0)=0) or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy)=3 or {$PKI.CRL.COVERAGE}=0 or {$PKI.NETWORK}=0 or {$PKI.APPLICABLE}=0'
+              name: 'EDO PKI CRL: снижено резервирование сетевых источников'
+              event_name: 'EDO PKI CRL: снижено резервирование сетевых источников с {HOST.NAME}'
+              priority: WARNING
+              manual_close: YES
+              description: |
+                Только для дашборда. Покрытие по сети подтверждено, но один из источников отказал. Что делать: проверить URL из операционных данных и сообщить владельцу публикации.
+              opdata: '{{ITEM.LASTVALUE4}.regsub("(.*)", \1)}'
+              dependencies:
+                - name: 'Windows: Active checks are not available'
+                  expression: 'min(/Windows by Zabbix agent active/zabbix[host,active_agent,available],{$AGENT.TIMEOUT})=2'
+                - name: 'Windows: Zabbix agent is not available'
+                  expression: 'nodata(/Windows by Zabbix agent active/agent.ping,{$AGENT.NODATA_TIMEOUT})=1'
+              tags:
+                - tag: scope
+                  value: availability
+                - tag: component
+                  value: crl
+                - tag: failure
+                  value: redundancy
+        - uuid: ee11909e2afb4a81a3b8c1a18fc759f3
+          name: 'EDO PKI CRL: диагностика покрытия'
+          type: DEPENDENT
+          key: edo.pki.crl.coverage.diagnostic
+          delay: '0'
+          history: 30d
+          value_type: TEXT
+          preprocessing:
+            - type: JSONPATH
+              parameters:
+                - $.diagnostic
+              error_handler: CUSTOM_VALUE
+              error_handler_params: 'Сборщик не вернул диагностику покрытия'
+          master_item:
+            key: 'edo.pki.crl.coverage["{$PKI.NETWORK}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.APPLICABLE}","{$PKI.CRL.COVERAGE}"]'
+          tags:
+            - tag: component
+              value: crl
+          triggers:
+            - uuid: 40ff5f09241f4a4a9a2d06f5fa7eebc9
+              expression: '(nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=1 or ((count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"eq",2)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.FAIL.PERIOD},"ne",2)=0) or (count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"eq",2)>=2 and count(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.redundancy,{$PKI.FAIL.PERIOD},"ne",2)=0)) and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.diagnostic)="")) and {$PKI.CRL.COVERAGE}=1 and {$PKI.NETWORK}=1 and {$PKI.APPLICABLE}=1'
+              name: 'EDO PKI CRL: применимость не удалось проверить'
+              event_name: 'EDO PKI CRL: применимость не удалось проверить с {HOST.NAME}'
+              priority: AVERAGE
+              manual_close: YES
+              description: |
+                Нет свежего результата или проверка не может подтвердить состояние два прохода. Что делать: проверить свежесть активного элемента, журнал Agent 2 и диагностику покрытия. Сетевые проблемы требуют отдельного подтверждения восстановления.
+              opdata: 'Последняя диагностика {{ITEM.LASTVALUE6}.regsub("(.*)", \1)}'
+              dependencies:
+                - name: 'Windows: Active checks are not available'
+                  expression: 'min(/Windows by Zabbix agent active/zabbix[host,active_agent,available],{$AGENT.TIMEOUT})=2'
+                - name: 'Windows: Zabbix agent is not available'
+                  expression: 'nodata(/Windows by Zabbix agent active/agent.ping,{$AGENT.NODATA_TIMEOUT})=1'
+              tags:
+                - tag: scope
+                  value: availability
+                - tag: component
+                  value: crl
+                - tag: failure
+                  value: verification
         - uuid: 1334d3b3b4ef47aabb063e97e1f3ca9b
           name: 'EDO PKI: результат сборщика'
           type: ZABBIX_ACTIVE
@@ -418,6 +551,25 @@ zabbix_export:
           enabled_lifetime_type: DISABLE_IMMEDIATELY
           description: 'Адреса CDP со всех звеньев цепочек действующих сертификатов и из {$PKI.CRL.URLS}. Пропавший адрес отключается сразу и удаляется через 7 дней.'
           item_prototypes:
+            - uuid: 0731a3fd2fc943de95f6cdb3f05efeba
+              name: 'EDO PKI CRL: {#URL} учитывается при проверке покрытия'
+              type: DEPENDENT
+              key: 'edo.pki.crl.managed["{#URL}"]'
+              delay: '0'
+              history: 7d
+              preprocessing:
+                - type: JSONPATH
+                  parameters:
+                    - '$.crl[?(@.url==''{#URL}'')].coverage_managed.first()'
+                  error_handler: CUSTOM_VALUE
+                  error_handler_params: '0'
+              master_item:
+                key: 'edo.pki["{$PKI.NETWORK}","{$PKI.LOCAL}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.CRL.URLS}","{$PKI.TSP.URLS}","{$PKI.APPLICABLE}"]'
+              tags:
+                - tag: component
+                  value: crl
+                - tag: url
+                  value: '{#URL}'
             - uuid: 00de3e89f24f449f82ee8a82d975a9c8
               name: 'EDO PKI CRL {#CA}: состояние {#URL}'
               type: DEPENDENT
@@ -510,9 +662,9 @@ zabbix_export:
                   value: '{#URL}'
           trigger_prototypes:
             - uuid: 76da0efe7fe74d4686ae878ac5b3e624
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1) and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
               recovery_mode: RECOVERY_EXPRESSION
-              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29))'
+              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29)) or ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               name: 'EDO PKI CRL {#CA}: узел недоступен {#URL}'
               event_name: 'EDO PKI: список отзыва {#CA} по {#URL} с {HOST.NAME}: узел недоступен'
               opdata: '{{ITEM.LASTVALUE3}.regsub("(.*)", \1)}'
@@ -539,9 +691,9 @@ zabbix_export:
                 - tag: scope
                   value: availability
             - uuid: 13b72b2ce2724c548a4230383feb2a7e
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="")'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               recovery_mode: RECOVERY_EXPRESSION
-              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39))'
+              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39)) or ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               name: 'EDO PKI CRL {#CA}: сервер отвечает ошибкой {#URL}'
               event_name: 'EDO PKI: список отзыва {#CA} по {#URL} с {HOST.NAME}: сервер отвечает ошибкой'
               opdata: '{{ITEM.LASTVALUE3}.regsub("(.*)", \1)}'
@@ -563,9 +715,9 @@ zabbix_export:
                 - tag: scope
                   value: availability
             - uuid: 65ceeef9291248cf9bcacdbc1b9a667f
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="")'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               recovery_mode: RECOVERY_EXPRESSION
-              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49))'
+              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49)) or ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               name: 'EDO PKI CRL {#CA}: не тот список {#URL}'
               event_name: 'EDO PKI: список отзыва {#CA} по {#URL} с {HOST.NAME}: не тот список'
               opdata: '{{ITEM.LASTVALUE3}.regsub("(.*)", \1)}'
@@ -590,9 +742,9 @@ zabbix_export:
                 - tag: scope
                   value: availability
             - uuid: 9450d170fef24deead0d90c484d57675
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29) and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39) and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49)'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29) and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39) and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49) and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               recovery_mode: RECOVERY_EXPRESSION
-              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29) or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39) or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49)'
+              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29) or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39) or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=40 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=49) or ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               name: 'EDO PKI CRL {#CA}: отказы разного вида {#URL}'
               event_name: 'EDO PKI: список отзыва {#CA} по {#URL} с {HOST.NAME}: отказы разного вида'
               opdata: '{{ITEM.LASTVALUE3}.regsub("(.*)", \1)}'
@@ -1631,6 +1783,9 @@ zabbix_export:
         - tag: vendor
           value: itforprof
       macros:
+        - macro: '{$PKI.CRL.COVERAGE}'
+          value: '0'
+          description: 'Включить проверку применимости CRL после установки обновлённого скрипта и UserParameter на хосте.'
         - macro: '{$PKI.ALERT}'
           value: '1'
           description: 'Проблемы по адресу включены (1) или выключены (0). Исключение адреса — контекст regex по адресу на шаблоне: {$PKI.ALERT:regex:"^http://имя/"} = 0. Значения при этом собираются.'
@@ -1670,7 +1825,7 @@ zabbix_export:
           value: 50m
           description: 'Окно без результата сборщика для Average «сборщик не работает». Больше двух {$PKI.INTERVAL} и больше {$AGENT.NODATA_TIMEOUT} (30m): при смерти агента первым поднимается его триггер.'
         - macro: '{$PKI.SCRIPT.MD5}'
-          value: 'a959b29a81a1bd3ec27d93a2955647ea'
+          value: 'dd3daaba488220c1c25f7dd5d4628e9c'
           description: 'MD5 текущей версии agent/edo-pki.ps1 (с BOM и CRLF, как после checkout). Меняется вместе со скриптом; расхождение на хосте — Average.'
         - macro: '{$PKI.STORES}'
           value: My

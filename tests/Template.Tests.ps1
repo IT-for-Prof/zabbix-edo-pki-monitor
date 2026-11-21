@@ -19,6 +19,8 @@ BeforeAll {
     $script:Macros = @{}
     foreach ($m in $script:T.macros) { $script:Macros[$m.macro] = $m }
     $script:MasterKey = 'edo.pki["{$PKI.NETWORK}","{$PKI.LOCAL}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.CRL.URLS}","{$PKI.TSP.URLS}","{$PKI.APPLICABLE}"]'
+    $script:CoverageKey = 'edo.pki.crl.coverage["{$PKI.NETWORK}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.APPLICABLE}","{$PKI.CRL.COVERAGE}"]'
+    $script:CoverageGate = '{$PKI.CRL.COVERAGE}=1 and nodata(/' + $script:Name + '/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/' + $script:Name + '/edo.pki.crl.coverage.availability)<>3 and last(/' + $script:Name + '/edo.pki.crl.managed["{#URL}"])=1'
     $script:WindowsDependencies = @(
         @{ name = 'Windows: Active checks are not available'; expression = 'min(/Windows by Zabbix agent active/zabbix[host,active_agent,available],{$AGENT.TIMEOUT})=2' }
         @{ name = 'Windows: Zabbix agent is not available'; expression = 'nodata(/Windows by Zabbix agent active/agent.ping,{$AGENT.NODATA_TIMEOUT})=1' }
@@ -49,7 +51,7 @@ BeforeAll {
 
 Describe 'Template shape' {
     It 'is a Zabbix 7.0 export with one template, team tags and unique UUIDs' {
-        $script:Export.zabbix_export.version | Should -Be '7.0'
+        $script:Export.zabbix_export.version | Should -Be '8.0'
         @($script:Export.zabbix_export.templates).Count | Should -Be 1
         $script:Name | Should -Be 'EDO PKI Monitor by Zabbix agent active'
         $tags = @{}; foreach ($tag in $script:T.tags) { $tags[$tag.tag] = $tag.value }
@@ -76,20 +78,29 @@ Describe 'Template shape' {
 Describe 'Collector item and agent config' {
     It 'the master item passes the macros in the collector argument order with the timeout and interval macros' {
         $master = @($script:T.items | Where-Object { $_.type -eq 'ZABBIX_ACTIVE' -and $_.key -like 'edo.pki*' })
-        $master.Count | Should -Be 1
+        $master.Count | Should -Be 2
+        $coverage = $master | Where-Object key -eq $script:CoverageKey
+        $coverage.timeout | Should -Be '600s'
+        $coverage.delay | Should -Be '15m'
+        $master = @($master | Where-Object key -eq $script:MasterKey)
         $master[0].key | Should -Be $script:MasterKey
         $master[0].value_type | Should -Be 'TEXT'
         $master[0].timeout | Should -Be '{$PKI.TIMEOUT}'
         $master[0].delay | Should -Be '{$PKI.INTERVAL}'
-        foreach ($i in @(Get-AllItems | Where-Object { $_.type -eq 'DEPENDENT' })) { $i.master_item.key | Should -Be $script:MasterKey -Because $i.key }
+        foreach ($i in @(Get-AllItems | Where-Object { $_.type -eq 'DEPENDENT' })) {
+            $key = if ($i.key -like 'edo.pki.crl.coverage.*') { $script:CoverageKey } else { $script:MasterKey }
+            $i.master_item.key | Should -Be $key -Because $i.key
+        }
         foreach ($r in $script:Rules) { $r.master_item.key | Should -Be $script:MasterKey -Because $r.key }
     }
 
     It 'UserParameter passes seven quoted arguments; install advice is a service restart' {
         $lines = @(Get-Content $script:ConfPath | Where-Object { $_ -match '^UserParameter=' })
-        $lines.Count | Should -Be 1
+        $lines.Count | Should -Be 2
         $lines[0] | Should -Match '^UserParameter=edo\.pki\[\*\],'
         foreach ($n in 1..7) { $lines[0] | Should -Match ([regex]::Escape("""`$$n""")) }
+        $lines[1] | Should -Match '^UserParameter=edo\.pki\.crl\.coverage\[\*\],'
+        $lines[1] | Should -Match ([regex]::Escape('"$1" "0" "$2" "$3" "" "" "$4" "coverage" "$5"') + '$')
         [IO.File]::ReadAllText($script:ConfPath) | Should -Match 'Restart-Service'
     }
 
@@ -132,7 +143,10 @@ Describe 'Discovery rules and item prototypes' {
                 $m.Groups[1].Value | Should -Be $list
                 $macroField[$m.Groups[3].Value] | Should -Be $m.Groups[2].Value -Because $jp
                 $script:PkiContract[$list] | Should -Contain $m.Groups[4].Value -Because $jp
-                $i.preprocessing[0].error_handler | Should -Be 'DISCARD_VALUE' -Because 'an object missing from one pass must not break the item'
+                if ($i.key -like 'edo.pki.crl.managed*') {
+                    $i.preprocessing[0].error_handler | Should -Be 'CUSTOM_VALUE'
+                    $i.preprocessing[0].error_handler_params | Should -Be '0' -Because 'an old collector must keep URL events enabled'
+                } else { $i.preprocessing[0].error_handler | Should -Be 'DISCARD_VALUE' }
             }
         }
     }
@@ -140,7 +154,11 @@ Describe 'Discovery rules and item prototypes' {
     It 'host items read existing top-level fields' {
         foreach ($i in @($script:T.items | Where-Object { $_.type -eq 'DEPENDENT' -and $_.preprocessing[0].type -eq 'JSONPATH' })) {
             $field = $i.preprocessing[0].parameters[0] -replace '^\$\.', ''
-            $script:PkiContract.result | Should -Contain $field -Because $i.key
+            if ($i.master_item.key -eq $script:CoverageKey) {
+                @('availability','redundancy','diagnostic') | Should -Contain $field -Because $i.key
+                $i.preprocessing[0].error_handler | Should -Be 'CUSTOM_VALUE'
+                if ($field -ne 'diagnostic') { $i.preprocessing[0].error_handler_params | Should -Be '2' }
+            } else { $script:PkiContract.result | Should -Contain $field -Because $i.key }
         }
     }
 
@@ -281,7 +299,7 @@ Describe 'Triggers' {
     It 'severities: no High or Disaster, Warning for expiring list and key and for a partly dead node, Info for explicit opt-out' {
         $all = @(Get-AllTriggers)
         @($all | Where-Object { $_.priority -in 'HIGH', 'DISASTER' }).Count | Should -Be 0
-        @($all | Where-Object { $_.priority -eq 'WARNING' }).Count | Should -Be 6
+        @($all | Where-Object { $_.priority -eq 'WARNING' }).Count | Should -Be 7
         @($all | Where-Object { $_.priority -eq 'INFO' }).Count | Should -Be 1
     }
 
@@ -309,16 +327,24 @@ Describe 'Triggers' {
                 $netGate = " and last(/$($script:Name)/edo.pki.net.fail)<80"
                 if ($cls -eq 'network') { $tr.expression | Should -BeLike "*$netGate" -Because $tr.name }
                 $plainExpression = $tr.expression.Replace($netGate, '') -replace ' and \(last\(/[^)]*reason\["\{#URL\}"\]\)<>"" or last\(/[^)]*reason\["\{#URL\}"\]\)=""\)', ''
+                $recovery = $tr.recovery_expression
+                if ($list -eq 'crl') {
+                    $gate = " and not ($($script:CoverageGate))"
+                    $plainExpression.EndsWith($gate) | Should -BeTrue
+                    $plainExpression = $plainExpression.Replace($gate, '')
+                    $recovery.EndsWith(" or ($($script:CoverageGate))") | Should -BeTrue
+                    $recovery = $recovery.Replace(" or ($($script:CoverageGate))", '')
+                }
                 $tr.recovery_mode | Should -Be 'RECOVERY_EXPRESSION' -Because $tr.name
                 if ($cls -eq 'mixed') {
                     $plainExpression | Should -Be ("min($k,$period)>=10 and max($k,$period)<90 and {`$PKI.ALERT:`"{#URL}`"}=1" + (($inClass | ForEach-Object { " and not ($_)" }) -join '')) -Because $tr.name
-                    $tr.recovery_expression | Should -Be ("max($k,$period)<10 or {`$PKI.ALERT:`"{#URL}`"}=0" + (($inClass | ForEach-Object { " or ($_)" }) -join '')) -Because $tr.name
+                    $recovery | Should -Be ("max($k,$period)<10 or {`$PKI.ALERT:`"{#URL}`"}=0" + (($inClass | ForEach-Object { " or ($_)" }) -join '')) -Because $tr.name
                     @($tr.dependencies).Count | Should -Be 1 -Because 'a dependency on the class triggers froze the mixed problem open (measured 17.09.2026)'
                     continue
                 }
                 $lo = $classes[$cls][0]; $hi = $classes[$cls][1]
                 $plainExpression | Should -Be "min($k,$period)>=$lo and max($k,$period)<=$hi and {`$PKI.ALERT:`"{#URL}`"}=1" -Because $tr.name
-                $tr.recovery_expression | Should -Be "max($k,$period)<10 or {`$PKI.ALERT:`"{#URL}`"}=0 or (min($k,$period)>=10 and max($k,$period)<90 and not (min($k,$period)>=$lo and max($k,$period)<=$hi))" -Because $tr.name
+                $recovery | Should -Be "max($k,$period)<10 or {`$PKI.ALERT:`"{#URL}`"}=0 or (min($k,$period)>=10 and max($k,$period)<90 and not (min($k,$period)>=$lo and max($k,$period)<=$hi))" -Because $tr.name
             }
         }
     }
@@ -355,6 +381,11 @@ Describe 'Triggers' {
         foreach ($d in $script:WindowsDependencies) { @($script:CollectorTrigger.dependencies | Where-Object { $_.name -eq $d.name -and $_.expression -eq $d.expression }).Count | Should -Be 1 }
         $all = @(Get-AllTriggers)
         foreach ($t in $all) {
+            if (@($t.tags | Where-Object { $_.tag -eq 'failure' -and $_.value -in 'coverage','redundancy','verification' }).Count) {
+                @($t.dependencies).Count | Should -Be 2
+                foreach ($d in $script:WindowsDependencies) { @($t.dependencies | Where-Object { $_.name -eq $d.name -and $_.expression -eq $d.expression }).Count | Should -Be 1 }
+                continue
+            }
             if ($t.name -eq $script:CollectorTrigger.name -or $t.name -like '*версия скрипта*') { continue }
             @($t.dependencies).Count | Should -BeGreaterThan 0 -Because $t.name
             # Zabbix 7.0.30 keeps a prototype dependency on discovered triggers only within one LLD rule (measured 17.09.2026).
