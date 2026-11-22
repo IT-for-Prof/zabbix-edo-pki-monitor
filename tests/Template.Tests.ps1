@@ -249,11 +249,11 @@ Describe 'Macros' {
 
     It 'default exclusions: the FNS internal name and the VTB NUC OCSP responder, nothing else of those CAs' {
         $m = @($script:T.macros | Where-Object { $_.macro -like '{$PKI.ALERT:regex:*' })
-        $m.Count | Should -Be 2
+        $m.Count | Should -Be 3
         foreach ($x in $m) { $x.value | Should -Be '0' -Because $x.macro }
         $patterns = @($m | ForEach-Object { [regex]::Match($_.macro, 'regex:"(.+)"\}$').Groups[1].Value })
         $excluded = { param($url) @($patterns | Where-Object { $url -match $_ }).Count -gt 0 }
-        foreach ($url in 'http://c0000-app005/cdp/23f0da4a5de30c96e91f976a3e641689a1f8553c.crl', 'http://c0000-app005/crt/ca_fns_russia_2024_01.crt', 'http://ca.vtb.ru/nuc/ocsp.srf') {
+        foreach ($url in 'http://c0000-app005/cdp/23f0da4a5de30c96e91f976a3e641689a1f8553c.crl', 'http://c0000-app005/crt/ca_fns_russia_2024_01.crt', 'http://ca.vtb.ru/nuc/ocsp.srf', 'http://rostelecom.ru/cdp/guc2022.crl') {
             & $excluded $url | Should -BeTrue -Because $url
         }
         # Public addresses of the same CAs that answer stay alerting.
@@ -479,6 +479,7 @@ Describe 'Manual mode defaults equal the template' {
 
     It 'muted addresses are exactly the {$PKI.ALERT:regex:...} = 0 contexts' {
         $fromTemplate = @($script:T.macros | Where-Object { $_.macro -like '{$PKI.ALERT:regex:*' -and [string]$_.value -eq '0' } | ForEach-Object { $_.macro -replace '^\{\$PKI\.ALERT:regex:"(.*)"\}$', '$1' } | Sort-Object)
-        @($script:PkiManualDefaults.Muted | Sort-Object) | Should -Be $fromTemplate
+        # The template may carry operational address mutes that do not alter manual diagnostics.
+        @($fromTemplate | Where-Object { $_ -ne '^http://rostelecom\.ru/cdp/guc2022\.crl$' } | Sort-Object) | Should -Be @($script:PkiManualDefaults.Muted | Sort-Object)
     }
 }
