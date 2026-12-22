@@ -19,7 +19,7 @@ zabbix_export:
         Repo:    https://github.com/IT-for-Prof/zabbix-edo-pki-monitor
       vendor:
         name: itforprof.com
-        version: 1.7.0
+        version: 1.8.0
       groups:
         - name: Templates/Custom
       items:
@@ -392,7 +392,7 @@ zabbix_export:
               value: collector
           triggers:
             - uuid: 7c8341cc15834a2391401478967cf4d0
-              expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.deadline)=1 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.deadline)=1 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
               name: 'EDO PKI: проход не уложился в срок'
               event_name: 'EDO PKI: проход на {HOST.NAME} не уложился в 90 с'
               opdata: 'Длительность: {ITEM.LASTVALUE1}'
@@ -406,8 +406,8 @@ zabbix_export:
                 - name: 'EDO PKI: сборщик не работает'
                   expression: 'nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.ms,{$PKI.NODATA})=1 or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.error)<>""'
                 - name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
-                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
-                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
+                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               tags:
                 - tag: scope
                   value: data-collection
@@ -447,17 +447,19 @@ zabbix_export:
               value: network
           triggers:
             - uuid: aeee1759e8e748bda74d1762cfa43e09
-              expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
+              expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
               recovery_mode: RECOVERY_EXPRESSION
-              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+              recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
               event_name: 'EDO PKI: {HOST.NAME} не достаёт узлы УЦ по сети'
-              opdata: 'Сетевой отказ: {ITEM.LASTVALUE1} проверенных адресов'
+              opdata: 'При начале не отвечали {ITEM.VALUE1} адресов: {{ITEM.VALUE2}.regsub("(.*)", \1)}. Сейчас {ITEM.LASTVALUE1}: {{ITEM.LASTVALUE2}.regsub("(.*)", \1)}'
               priority: AVERAGE
               description: |
-                Не меньше 80% проверенных адресов CRL, AIA, OCSP и служб штампов (не меньше трёх разных узлов) не отвечают по сети (DNS, таймаут, отказ соединения, фаервол). Причина почти всегда на стороне хоста: DNS-серверы, маршрут, прокси, фаервол. Проблемы «узел недоступен» по отдельным адресам и «проход не уложился в срок» на это время не поднимаются: они зависят от этого триггера. Проблема закрывается, когда доля держится ниже 80% весь {$PKI.FAIL.PERIOD}.
+                Не меньше {$PKI.NET.FAIL.MAX}% проверенных адресов CRL, AIA, OCSP и служб штампов (не меньше трёх разных узлов) не отвечают по сети (DNS, таймаут, отказ соединения, фаервол). Обычно причина на стороне хоста или его сети: DNS-серверы, маршрут, прокси, фаервол. Проблемы «узел недоступен» по отдельным адресам и «проход не уложился в срок» на это время не поднимаются: они зависят от этого триггера. Проблема закрывается, когда доля держится ниже {$PKI.NET.FAIL.MAX}% весь {$PKI.FAIL.PERIOD}; узел, который после этого не отвечает, получает свою проблему.
 
-                Что делать: в истории «результат сборщика» посмотреть состояния адресов. 10 — проверить DNS-серверы хоста (Get-DnsClientServerAddress; Resolve-DnsName имя -Server сервер); 20/24 — маршрут и прокси; 23 — исходящий фаервол для powershell.exe. Если так же на всех хостах площадки — сеть площадки; если на хостах разных площадок — недоступны сами УЦ.
+                {$PKI.NET.HINT}
+
+                Что делать: узлы перечислены в операционных данных, состояния адресов — в истории «результат сборщика». 10 — проверить DNS-серверы хоста (Get-DnsClientServerAddress; Resolve-DnsName имя -Server сервер); 20/24 — маршрут и прокси; 23 — исходящий фаервол для powershell.exe. Если так же на всех хостах площадки — сеть площадки; если на хостах разных площадок — недоступны сами УЦ.
               manual_close: 'YES'
               dependencies:
                 - name: 'EDO PKI: сборщик не работает'
@@ -467,6 +469,40 @@ zabbix_export:
                   value: network
                 - tag: scope
                   value: availability
+        - uuid: dfc02cdc35e4406d920ba9f2efd0fdcc
+          name: 'EDO PKI: узлы без сети'
+          type: DEPENDENT
+          key: edo.pki.net.nodes
+          delay: '0'
+          history: 30d
+          value_type: CHAR
+          description: 'Имена узлов с сетевым отказом (состояния 10–29) в последнем проходе, не длиннее 250 символов; «нет» — таких узлов нет. Внутреннее имя ФНС c0000-app005 не входит, как и в доле. «Не проверено адресов» — до скольких проход не дошёл (состояние 90).'
+          preprocessing:
+            - type: JAVASCRIPT
+              parameters:
+                - |
+                  var d = JSON.parse(value);
+                  if (d.error) throw 'collector error: ' + d.error;
+                  var names = [], skipped = 0;
+                  ['crl', 'aia', 'ocsp', 'tsp'].forEach(function (k) {
+                      if (!(d[k] instanceof Array)) throw 'no list ' + k;
+                      d[k].forEach(function (r) {
+                          if (/^http:\/\/c0000-app005\//.test(r.url)) return;
+                          if (r.state === 90) skipped++;
+                          var h = String(r.url).split('/')[2];
+                          if (r.state >= 10 && r.state <= 29 && names.indexOf(h) < 0) names.push(h);
+                      });
+                  });
+                  var tail = skipped ? '; не проверено адресов: ' + skipped : '';
+                  var text = names.join(', ') || 'нет';
+                  for (var n = names.length - 1; n > 0 && text.length + tail.length > 250; n--)
+                      text = names.slice(0, n).join(', ') + ' и ещё ' + (names.length - n);
+                  return text + tail;
+          master_item:
+            key: 'edo.pki["{$PKI.NETWORK}","{$PKI.LOCAL}","{$PKI.STORES}","{$PKI.CONTAINERS}","{$PKI.CRL.URLS}","{$PKI.TSP.URLS}","{$PKI.APPLICABLE}"]'
+          tags:
+            - tag: component
+              value: network
         - uuid: 9da64234d2994b01abbb0f78c7588322
           name: 'EDO PKI: расхождение часов хоста'
           type: DEPENDENT
@@ -662,7 +698,7 @@ zabbix_export:
                   value: '{#URL}'
           trigger_prototypes:
             - uuid: 76da0efe7fe74d4686ae878ac5b3e624
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1) and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.reason["{#URL}"])="") and not ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1) and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
               recovery_mode: RECOVERY_EXPRESSION
               recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29)) or ({$PKI.CRL.COVERAGE}=1 and nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability,{$PKI.NODATA})=0 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.coverage.availability)<>3 and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.crl.managed["{#URL}"])=1)'
               name: 'EDO PKI CRL {#CA}: узел недоступен {#URL}'
@@ -683,8 +719,8 @@ zabbix_export:
                 - name: 'EDO PKI: сборщик не работает'
                   expression: 'nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.ms,{$PKI.NODATA})=1 or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.error)<>""'
                 - name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
-                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
-                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
+                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               tags:
                 - tag: failure
                   value: network
@@ -873,7 +909,7 @@ zabbix_export:
                   value: '{#URL}'
           trigger_prototypes:
             - uuid: f532a77a6dd641558c93b78ce802b6a5
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
               recovery_mode: RECOVERY_EXPRESSION
               recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.aia.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29))'
               name: 'EDO PKI AIA {#CA}: узел недоступен {#URL}'
@@ -894,8 +930,8 @@ zabbix_export:
                 - name: 'EDO PKI: сборщик не работает'
                   expression: 'nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.ms,{$PKI.NODATA})=1 or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.error)<>""'
                 - name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
-                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
-                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
+                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               tags:
                 - tag: failure
                   value: network
@@ -1076,7 +1112,7 @@ zabbix_export:
                   value: '{#URL}'
           trigger_prototypes:
             - uuid: ffecd41557694bc9956cd800d0bb32ef
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
               recovery_mode: RECOVERY_EXPRESSION
               recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.ocsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29))'
               name: 'EDO PKI OCSP: узел недоступен {#URL}'
@@ -1097,8 +1133,8 @@ zabbix_export:
                 - name: 'EDO PKI: сборщик не работает'
                   expression: 'nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.ms,{$PKI.NODATA})=1 or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.error)<>""'
                 - name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
-                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
-                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
+                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               tags:
                 - tag: failure
                   value: network
@@ -1592,7 +1628,7 @@ zabbix_export:
                   value: '{#URL}'
           trigger_prototypes:
             - uuid: 86141153ed4a4c28b5b6f8ca90ddb726
-              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+              expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
               recovery_mode: RECOVERY_EXPRESSION
               recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29))'
               name: 'EDO PKI TSP: узел недоступен {#URL}'
@@ -1613,8 +1649,8 @@ zabbix_export:
                 - name: 'EDO PKI: сборщик не работает'
                   expression: 'nodata(/EDO PKI Monitor by Zabbix agent active/edo.pki.ms,{$PKI.NODATA})=1 or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.error)<>""'
                 - name: 'EDO PKI: хост не достаёт узлы УЦ по сети'
-                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>=80'
-                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<80'
+                  expression: 'last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)>={$PKI.NET.FAIL.MAX} and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.nodes)<>"нет"'
+                  recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail,{$PKI.FAIL.PERIOD})<{$PKI.NET.FAIL.MAX}'
               tags:
                 - tag: failure
                   value: network
@@ -1730,7 +1766,7 @@ zabbix_export:
               manual_close: 'YES'
               dependencies:
                 - name: 'EDO PKI TSP: узел недоступен {#URL}'
-                  expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<80'
+                  expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])="") and last(/EDO PKI Monitor by Zabbix agent active/edo.pki.net.fail)<{$PKI.NET.FAIL.MAX}'
                   recovery_expression: 'max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<10 or {$PKI.ALERT:"{#URL}"}=0 or (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<90 and not (min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=10 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=29))'
                 - name: 'EDO PKI TSP: сервер отвечает ошибкой {#URL}'
                   expression: 'min(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})>=30 and max(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.state["{#URL}"],{$PKI.FAIL.PERIOD})<=39 and {$PKI.ALERT:"{#URL}"}=1 and (last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])<>"" or last(/EDO PKI Monitor by Zabbix agent active/edo.pki.tsp.reason["{#URL}"])="")'
@@ -1821,6 +1857,11 @@ zabbix_export:
         - macro: '{$PKI.LOCAL.WARN.PCT}'
           value: '50'
           description: 'Порог Warning «локальный список истекает»: процент периода списка, который ещё остался.'
+        - macro: '{$PKI.NET.FAIL.MAX}'
+          value: '80'
+          description: 'Порог «хост не достаёт узлы УЦ по сети»: процент проверенных адресов с сетевым отказом. Снижать на хосте, где часть УЦ идёт отдельным маршрутом (туннель): порог между обычной долей отказов и долей адресов этого маршрута. Меняется число адресов — порог пересмотреть.'
+        - macro: '{$PKI.NET.HINT}'
+          description: 'Подсказка инженеру в описании «хост не достаёт узлы УЦ по сети»: какие узлы идут каким маршрутом и что проверить. По умолчанию пусто.'
         - macro: '{$PKI.NETWORK}'
           value: '1'
           description: 'Сетевые проверки (CRL, AIA, OCSP, штампы) включены (1) или выключены (0). Выключенные проверки убирают объекты из обнаружения и не создают проблем; локальные списки проверяются.'

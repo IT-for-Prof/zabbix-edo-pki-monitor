@@ -324,7 +324,7 @@ Describe 'Triggers' {
                 $cls = @($tr.tags | Where-Object { $_.tag -eq 'failure' })[0].value
                 # A local copy: writing the stripped expression back into the parsed template hid dependencies that no
                 # longer matched their target from the dependency test below, and the template stopped importing.
-                $netGate = " and last(/$($script:Name)/edo.pki.net.fail)<80"
+                $netGate = " and last(/$($script:Name)/edo.pki.net.fail)<{`$PKI.NET.FAIL.MAX}"
                 if ($cls -eq 'network') { $tr.expression | Should -BeLike "*$netGate" -Because $tr.name }
                 $plainExpression = $tr.expression.Replace($netGate, '') -replace ' and \(last\(/[^)]*reason\["\{#URL\}"\]\)<>"" or last\(/[^)]*reason\["\{#URL\}"\]\)=""\)', ''
                 $recovery = $tr.recovery_expression
@@ -416,15 +416,19 @@ Describe 'Host network share' {
         $script:NetItem.preprocessing[0].error_handler | Should -Be 'DISCARD_VALUE'
         $net = "/$($script:Name)/edo.pki.net.fail"
         # The parent fires on one pass, the children need {$PKI.FAIL.PERIOD}: the parent is open first when the share jumps.
-        $script:NetTrigger.expression | Should -Be "last($net)>=80"
+        # <>"нет" waits for the node list of the same pass; {ITEM.VALUE2} shows it.
+        $script:NetTrigger.expression | Should -Be "last($net)>={`$PKI.NET.FAIL.MAX} and last(/$($script:Name)/edo.pki.net.nodes)<>`"нет`""
+        $script:NetTrigger.opdata | Should -Be 'При начале не отвечали {ITEM.VALUE1} адресов: {{ITEM.VALUE2}.regsub("(.*)", \1)}. Сейчас {ITEM.LASTVALUE1}: {{ITEM.LASTVALUE2}.regsub("(.*)", \1)}'
         $script:NetTrigger.recovery_mode | Should -Be 'RECOVERY_EXPRESSION'
-        $script:NetTrigger.recovery_expression | Should -Be "max($net,{`$PKI.FAIL.PERIOD})<80"
+        $script:NetTrigger.recovery_expression | Should -Be "max($net,{`$PKI.FAIL.PERIOD})<{`$PKI.NET.FAIL.MAX}"
         @($script:NetTrigger.dependencies | ForEach-Object name) | Should -Be @($script:CollectorTrigger.name)
         $children = @(Get-AllTriggers | Where-Object { $_.name -ne $script:NetTrigger.name -and @($_.tags | Where-Object { $_.tag -eq 'failure' -and $_.value -eq 'network' }).Count })
         $children.Count | Should -Be 4
         $children += @(Get-AllTriggers | Where-Object { $_.expression -match 'edo\.pki\.deadline' })
+        Get-MacroValue '{$PKI.NET.FAIL.MAX}' | Should -Be '80'
+        @(Get-AllTriggers | Where-Object { @($_.dependencies | Where-Object { $_.name -eq $script:NetTrigger.name }).Count }).Count | Should -Be $children.Count -Because 'problems of another kind must not wait for the host problem'
         foreach ($c in $children) {
-            $c.expression | Should -BeLike "*and last($net)<80" -Because "$($c.name): no race with the parent on one collector result"
+            $c.expression | Should -BeLike "*and last($net)<{`$PKI.NET.FAIL.MAX}" -Because "$($c.name): no race with the parent on one collector result"
             @($c.dependencies | Where-Object { $_.name -eq $script:NetTrigger.name -and $_.expression -eq $script:NetTrigger.expression -and $_.recovery_expression -eq $script:NetTrigger.recovery_expression }).Count | Should -Be 1 -Because $c.name
         }
     }
@@ -451,6 +455,29 @@ console.log(JSON.stringify(out));
         )
         $out = & $node.Source $js (ConvertTo-Json -InputObject $cases -Depth 5 -Compress) | ConvertFrom-Json
         @($out | ForEach-Object { [string]$_ }) | Should -Be @('100', '0', '0', '25', '100', '0', 'throw', 'throw')
+    }
+
+    It 'the node list names failed nodes once, fits a CHAR item and discards a failed pass' {
+        $node = Get-Command node -ErrorAction SilentlyContinue
+        if (-not $node) { Set-ItResult -Skipped -Because 'node is not installed'; return }
+        $item = @($script:T.items | Where-Object { $_.key -eq 'edo.pki.net.nodes' })[0]
+        $item.master_item.key | Should -Be $script:MasterKey
+        $item.value_type | Should -Be 'CHAR'
+        $js = Join-Path $TestDrive 'nodes.js'
+        Set-Content -Path $js -Encoding UTF8 -Value ("function nodes(value) {`n" + $item.preprocessing[0].parameters[0] + "`n}`n" + @'
+function row(state, host, path) { return { url: 'http://' + host + '/' + (path || 'x'), state: state }; }
+function run(crl, tsp) { try { return nodes(JSON.stringify({ crl: crl, aia: [], ocsp: [], tsp: tsp || [] })); } catch (e) { return 'throw'; } }
+var many = []; for (var i = 10; i < 40; i++) many.push(row(20, 'node' + i + '.example'));
+var long = run(many, [row(90, 'z.example')]), shown = long.split(' и ещё ')[0].split(', ').length;
+console.log([
+    run([row(10, 'a.example', 1), row(29, 'a.example', 2), row(9, 'b.example'), row(30, 'c.example')], [row(20, 'd.example')]) === 'a.example, d.example',
+    run([row(0, 'a.example'), row(10, 'c0000-app005')]) === 'нет',
+    run([row(10, 'a.example'), row(90, 'b.example')], [row(90, 'c.example')]) === 'a.example; не проверено адресов: 2',
+    long.length <= 250 && long.indexOf(' и ещё ' + (30 - shown) + '; не проверено адресов: 1') > 0,
+    run(null) === 'throw'
+].join());
+'@)
+        & $node.Source $js | Should -Be 'true,true,true,true,true'
     }
 }
 
