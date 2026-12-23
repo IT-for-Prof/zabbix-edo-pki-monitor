@@ -176,16 +176,23 @@ Describe 'Discovery rules and item prototypes' {
         }
         # {ITEM.LASTVALUE<N>} counts item functions of the expression in order, repeats included: in
         # min(state) and max(state) and last(reason) the reason is 3, not 2 (2 showed the state, 21.09.2026).
-        $reasonTriggers = 0
+        $reasonTriggers = 0; $atStart = 0
         foreach ($t in Get-AllTriggers) {
             $functions = @([regex]::Matches($t.expression, '\w+\(/[^/]+/([a-z0-9_.]+)') | ForEach-Object { $_.Groups[1].Value })
             $reason = [array]::FindIndex([string[]]$functions, [Predicate[string]] { param($k) $k -match '\.reason$' }) + 1
             # A valid list that expires has no failure reason to show: its opdata is the share of the period left.
             if ($reason -eq 0 -or $t.expression -match 'local\.state\["\{#AKI\}"\]\)=0') { continue }
             $reasonTriggers++
-            $t.opdata | Should -Match "\{ITEM\.LASTVALUE$reason\}" -Because "$($t.name): the reason is item $reason of the expression"
+            # A task is created 20 minutes later: by then the last reason of a short failure is empty.
+            if ($t.priority -eq 'AVERAGE' -and $t.expression -notmatch 'local\.state') {
+                $atStart++
+                $functions[0] | Should -Match '\.state$' -Because $t.name
+                $t.opdata | Should -Be "Последняя проверка: {ITEM.LASTVALUE1}{{ITEM.LASTVALUE$reason}.regsub(`"^(.+?)\. Что делать`", `" — \1`")}. При начале: {{ITEM.VALUE$reason}.regsub(`"(.*)`", \1)}" -Because $t.name
+            }
+            else { $t.opdata | Should -Match "\{ITEM\.LASTVALUE$reason\}" -Because "$($t.name): the reason is item $reason of the expression" }
         }
         $reasonTriggers | Should -Be 24
+        $atStart | Should -Be 18
     }
 
     It 'text values in operational data are shown whole: the frontend cuts a bare {ITEM.LASTVALUE} of text to 20 characters' {
@@ -195,10 +202,10 @@ Describe 'Discovery rules and item prototypes' {
         $wrapped = 0
         foreach ($t in Get-AllTriggers) {
             $functions = @([regex]::Matches($t.expression, '\w+\(/[^/]+/([a-z0-9_.]+(?:\[[^\]]*\])?)') | ForEach-Object { $_.Groups[1].Value })
-            foreach ($m in [regex]::Matches([string]$t.opdata, '(?<!\{)\{ITEM\.LASTVALUE(\d)\}')) {
+            foreach ($m in [regex]::Matches([string]$t.opdata, '(?<!\{)\{ITEM\.(?:LAST)?VALUE(\d)\}')) {
                 $types[$functions[[int]$m.Groups[1].Value - 1]] | Should -Not -BeIn @('CHAR', 'TEXT', 'LOG') -Because "$($t.name): $($m.Value) is text and must be wrapped"
             }
-            $wrapped += [regex]::Matches([string]$t.opdata, '\{\{ITEM\.LASTVALUE\d\}\.regsub\("\(\.\*\)", \\1\)\}').Count
+            $wrapped += [regex]::Matches([string]$t.opdata, '\{\{ITEM\.(?:LAST)?VALUE\d\}\.regsub\("\(\.\*\)", \\1\)\}').Count
         }
         $wrapped | Should -BeGreaterThan 20
     }
